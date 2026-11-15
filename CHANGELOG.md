@@ -165,6 +165,8 @@
 
 - `help/dsp_graph~.new.maxhelp` and `help/joy~.new.maxhelp`: copies of the help patches with an added column covering the new tokens, params and the `params` message. The `joy~` copy also updates the token list in `[p reference]`. Both copies have a "Header params" group (`def param`, a `def` that reads it, `undef`) and the `param freq default` and `resetparams` messages. The originals are unchanged. `README.md` documents header params and both reset messages.
 
+- `help/joy~.new2.maxhelp` and `help/dsp_graph~.new.maxhelp`: the help in four tabs, each fitting one screen. `intro` has generators, stack ops, filters, inputs, multi-output, `let` and buffer mode; `advanced` has envelopes, band-limited oscillators, delays, feedback, comparisons, EQ and units; `defs` has functions, file loading, shadowing, params, header params and drums, which need their defs in the same `joy~`. Each example tab has its own `joy~` chain. `reference` groups messages, arguments, outlets, name lookup and (`joy~` only) buffer mode, and lists every DSP token with its inputs in stack order. `dsp_graph~` has no buffer mode, so its intro has the extra generator and `mix` examples instead.
+
 - `patchers/dsp_cmds.txt` and `patchers/README.md`: entries 36-68 for the same examples, including drums.
 
 - 28 new unit tests (82 -> 110 total): multi-name let (6), comparisons (1), svfnotch (1), delayf (2), line/ar envelopes (2), pink independence (1), noise independence (1), dust independence (1), hp1 (1), svflp/svfhp/svfbp attenuation (3), delay multi-sample (1), sah rising-edge (1), latch zero-hold (1), func body/name overflow (2), comparison folding (1), delay boundary (3: one-sample, near-max clamping for both `delay` and `delayf`).
