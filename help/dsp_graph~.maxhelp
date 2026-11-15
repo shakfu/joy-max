@@ -3,14 +3,23 @@
         "fileversion": 1,
         "appversion": {
             "major": 9,
-            "minor": 1,
-            "revision": 2,
+            "minor": 2,
+            "revision": 1,
             "architecture": "x64",
             "modernui": 1
         },
         "classnamespace": "box",
-        "rect": [ 100.0, 87.0, 1086.0, 959.0 ],
+        "rect": [ 176.0, 92.0, 609.0, 774.0 ],
         "boxes": [
+            {
+                "box": {
+                    "id": "obj-1",
+                    "maxclass": "scope~",
+                    "numinlets": 2,
+                    "numoutlets": 0,
+                    "patching_rect": [ 583.0, 1154.0, 345.0, 111.5 ]
+                }
+            },
             {
                 "box": {
                     "id": "obj-dac",
@@ -170,7 +179,7 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 174.0, 195.0, 126.0, 22.0 ],
+                    "patching_rect": [ 174.0, 195.0, 114.0, 22.0 ],
                     "text": "69 mtof sinosc 0.3 *"
                 }
             },
@@ -431,7 +440,7 @@
                     "maxclass": "comment",
                     "numinlets": 1,
                     "numoutlets": 0,
-                    "patching_rect": [ 218.5, 579.0, 290.0, 20.0 ],
+                    "patching_rect": [ 240.0, 579.0, 290.0, 20.0 ],
                     "text": "feedback FM -- fbread1 modulates sinosc frequency"
                 }
             },
@@ -776,7 +785,7 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 445.0, 1141.0, 200.0, 22.0 ]
+                    "patching_rect": [ 273.0, 1090.0, 200.0, 22.0 ]
                 }
             },
             {
@@ -785,7 +794,7 @@
                     "maxclass": "comment",
                     "numinlets": 1,
                     "numoutlets": 0,
-                    "patching_rect": [ 170.0, 1205.0, 100.0, 20.0 ],
+                    "patching_rect": [ 265.0, 1116.0, 100.0, 20.0 ],
                     "text": "info outlet"
                 }
             },
@@ -943,7 +952,15 @@
             },
             {
                 "patchline": {
+                    "destination": [ "obj-1", 0 ],
+                    "order": 0,
+                    "source": [ "obj-dg", 0 ]
+                }
+            },
+            {
+                "patchline": {
                     "destination": [ "obj-gain", 0 ],
+                    "order": 1,
                     "source": [ "obj-dg", 0 ]
                 }
             },
