@@ -1,0 +1,8 @@
+(*
+    module  : frename.joy
+    version : 1.5
+    date    : 03/22/24
+*)
+"frename.tmp" "w" fopen fclose.
+"frename.tmp" "frename.dummy" frename.
+$ rm frename.dummy

@@ -1,0 +1,6 @@
+(* Fibonacci - compiled example *)
+
+DEFINE fib == [2 <] [] [dup 1 - fib swap 2 - fib +] ifte.
+
+(* Compute fib(10) *)
+[10 fib put] "fib.c" compile-to-file.

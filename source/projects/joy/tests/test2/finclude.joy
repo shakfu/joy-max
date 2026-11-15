@@ -1,0 +1,15 @@
+(*
+    module  : finclude.joy
+    version : 1.1
+    date    : 06/21/24
+*)
+"finclude.tmp" "w" fopen
+1 fput '\n fputch
+2 fput '\n fputch
+3 fput '\n fputch
+fclose
+"finclude.tmp" finclude
+stack [3 2 1] equal.
+"finclude.tmp" fremove.
+
+"exist" finclude.

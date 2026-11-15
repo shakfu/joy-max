@@ -1,0 +1,26 @@
+.DS_Store
+__pycache__
+
+*.tar
+build/
+*.o
+*.dylib
+*.dll
+*.a
+
+generated/
+
+# REPL history, written to the directory joy runs in
+.joy_history
+
+# cache
+.*_cache
+.cache
+
+# agentics
+.claude
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+REVIEW.md
+

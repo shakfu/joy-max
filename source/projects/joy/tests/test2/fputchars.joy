@@ -1,0 +1,8 @@
+(*
+    module  : fputchars.joy
+    version : 1.6
+    date    : 03/22/24
+*)
+"fputchars.tmp" "w" fopen "\"test\"\n" fputchars fclose.
+$ cat fputchars.tmp
+$ rm fputchars.tmp

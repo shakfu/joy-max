@@ -1,0 +1,6 @@
+(* Simple test - constant folding example *)
+
+DEFINE square == dup *.
+
+(* 5 dup * 3 + folds to 28 *)
+[5 dup * 3 + put 7 square put] "simple.c" compile-to-file.

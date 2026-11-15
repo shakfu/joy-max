@@ -1,0 +1,8 @@
+(*
+    module  : fputstring.joy
+    version : 1.6
+    date    : 03/22/24
+*)
+"fputstring.tmp" "w" fopen "\"test\"\n" fputstring fclose.
+$ cat fputstring.tmp
+$ rm fputstring.tmp
