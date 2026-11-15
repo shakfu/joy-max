@@ -23,6 +23,8 @@
  *    param <name> default -- restore one param to its default
  *    params               -- list params: "param <name> <value>" on info outlet
  *    resetparams          -- set every param to its default, then list them
+ *    getbuf <name>        -- push each buffer~ channel onto the Joy stack as a list
+ *    putbuf <name>        -- pop one list per channel into a buffer~, resizing it
  *    stop                 -- silence (both modes)
  *
  *  Usage:
@@ -36,10 +38,12 @@
 #include "ext.h"
 #include "ext_obex.h"
 #include "z_dsp.h"
+#include "ext_buffer.h"
 
 #include "joy/joy.h"
 #include "joy_max_bridge.h"
 #include "dsp_graph.h"
+#include "joy_lists.h"
 
 #include <stdatomic.h>
 
@@ -109,6 +113,8 @@ static void  joy_tilde_undef(t_joy_tilde* x, t_symbol* s);
 static void  joy_tilde_cleardef(t_joy_tilde* x);
 static void  joy_tilde_load(t_joy_tilde* x, t_symbol* s);
 static void  joy_tilde_load_file(t_joy_tilde* x, const char* filename);
+static void  joy_tilde_getbuf(t_joy_tilde* x, t_symbol* name);
+static void  joy_tilde_putbuf(t_joy_tilde* x, t_symbol* name);
 
 /* I/O callbacks */
 static void  tilde_io_write_char(void* user_data, int ch);
@@ -154,6 +160,8 @@ void ext_main(void* r)
     class_addmethod(c, (method)joy_tilde_undef,     "undef",    A_SYM, 0);
     class_addmethod(c, (method)joy_tilde_cleardef,  "cleardef", 0);
     class_addmethod(c, (method)joy_tilde_load,      "load",     A_SYM, 0);
+    class_addmethod(c, (method)joy_tilde_getbuf,    "getbuf",   A_SYM, 0);
+    class_addmethod(c, (method)joy_tilde_putbuf,    "putbuf",   A_SYM, 0);
     class_addmethod(c, (method)joy_tilde_assist,    "assist",   A_CANT, 0);
 
     CLASS_ATTR_LONG(c, "verbose", 0, t_joy_tilde, verbose);
@@ -963,6 +971,152 @@ static long joy_tilde_read_list_to_buffer(pEnv env, Index list,
         POP(node);
     }
     return i;
+}
+
+/* ---------- buffer~ access ---------- */
+
+/* The buffer~ bound to name, or NULL after posting an error. Free *ref with object_free. */
+static t_buffer_obj* joy_tilde_find_buffer(t_joy_tilde* x, const char* msg, t_symbol* name,
+                                           t_buffer_ref** ref)
+{
+    *ref = buffer_ref_new((t_object*)x, name);
+    t_buffer_obj* b = *ref ? buffer_ref_getobject(*ref) : NULL;
+    if (!b) {
+        object_error((t_object*)x, "%s: no buffer~ named '%s'", msg, name->s_name);
+        if (*ref)
+            object_free(*ref);
+        *ref = NULL;
+    }
+    return b;
+}
+
+/*
+ * getbuf <name> -- push each channel of a buffer~ as a list of floats,
+ * channel 1 deepest, as buffer mode maps stack values to outlets.
+ * Samples are copied out under the lock; the lists are built after it.
+ */
+static void joy_tilde_getbuf(t_joy_tilde* x, t_symbol* name)
+{
+    if (!x->ctx)
+        return;
+    t_buffer_ref* ref;
+    t_buffer_obj* b = joy_tilde_find_buffer(x, "getbuf", name, &ref);
+    if (!b)
+        return;
+
+    float* s = buffer_locksamples(b);
+    long frames = s ? (long)buffer_getframecount(b) : 0;
+    long nch = (long)buffer_getchannelcount(b);
+    if (frames > JOY_TILDE_MAX_BUF_LEN) {
+        buffer_unlocksamples(b);
+        object_free(ref);
+        object_error((t_object*)x, "getbuf: '%s' has %ld frames (max %ld)",
+                     name->s_name, frames, (long)JOY_TILDE_MAX_BUF_LEN);
+        return;
+    }
+    double* tmp = NULL;
+    if (frames > 0) {
+        tmp = (double*)sysmem_newptr(frames * nch * sizeof(double));
+        if (!tmp) {
+            buffer_unlocksamples(b);
+            object_free(ref);
+            object_error((t_object*)x, "getbuf: allocation failed");
+            return;
+        }
+        for (long ch = 0; ch < nch; ch++)
+            for (long f = 0; f < frames; f++)
+                tmp[ch * frames + f] = s[f * nch + ch];
+    }
+    if (s)
+        buffer_unlocksamples(b);
+    object_free(ref);
+
+    pEnv env = joy_get_env(x->ctx);
+    for (long ch = 0; ch < nch; ch++)
+        jm_push_list(env, tmp ? tmp + ch * frames : NULL, frames);
+    if (tmp)
+        sysmem_freeptr(tmp);
+    if (x->verbose)
+        object_post((t_object*)x, "getbuf %s: %ld ch x %ld frames", name->s_name, nch, frames);
+}
+
+/*
+ * putbuf <name> -- pop one list or vector per buffer~ channel (top of stack is
+ * the last channel) and write them. The buffer~ is resized to their length.
+ * Everything is checked before the stack or the buffer changes.
+ */
+static void joy_tilde_putbuf(t_joy_tilde* x, t_symbol* name)
+{
+    if (!x->ctx)
+        return;
+    t_buffer_ref* ref;
+    t_buffer_obj* b = joy_tilde_find_buffer(x, "putbuf", name, &ref);
+    if (!b)
+        return;
+
+    pEnv env = joy_get_env(x->ctx);
+    long nch = (long)buffer_getchannelcount(b);
+    long len = -1;
+    Index st = env->stck;
+    for (long c = 0; c < nch; c++, st = nextnode1(st)) {
+        long n = st ? jm_numbers_len(env, st) : -1;
+        if (!st || n < 0 || (len >= 0 && n != len)) {
+            object_error((t_object*)x,
+                !st    ? "putbuf: '%s' has %ld channels, so needs %ld lists on the stack" :
+                n < 0  ? "putbuf: '%s' needs %ld lists or vectors of numbers (one per channel)" :
+                         "putbuf: '%s' needs %ld lists of equal length",
+                name->s_name, nch, nch);
+            object_free(ref);
+            return;
+        }
+        len = n;
+    }
+    if (len <= 0 || len > JOY_TILDE_MAX_BUF_LEN) {
+        object_error((t_object*)x, "putbuf: length %ld is outside 1..%ld", len,
+                     (long)JOY_TILDE_MAX_BUF_LEN);
+        object_free(ref);
+        return;
+    }
+
+    /* copy out first: no Joy allocation happens here, so the Index values hold */
+    double* tmp = (double*)sysmem_newptr(len * nch * sizeof(double));
+    if (!tmp) {
+        object_error((t_object*)x, "putbuf: allocation failed");
+        object_free(ref);
+        return;
+    }
+    st = env->stck;
+    for (long c = 0; c < nch; c++, st = nextnode1(st))
+        jm_numbers_read(env, st, tmp + (nch - 1 - c) * len, len);
+
+    if ((long)buffer_getframecount(b) != len) {
+        t_atom a;
+        atom_setlong(&a, len);
+        object_method_typed(b, gensym("sizeinsamps"), 1, &a, NULL);
+    }
+    float* s = buffer_locksamples(b);
+    long frames = s ? (long)buffer_getframecount(b) : 0;
+    if (!s || frames != len || (long)buffer_getchannelcount(b) != nch) {
+        if (s)
+            buffer_unlocksamples(b);
+        object_error((t_object*)x, "putbuf: could not resize '%s' to %ld frames",
+                     name->s_name, len);
+        sysmem_freeptr(tmp);
+        object_free(ref);
+        return;
+    }
+    for (long ch = 0; ch < nch; ch++)
+        for (long f = 0; f < len; f++)
+            s[f * nch + ch] = (float)tmp[ch * len + f];
+    buffer_unlocksamples(b);
+    buffer_setdirty(b);
+    sysmem_freeptr(tmp);
+    object_free(ref);
+
+    for (long c = 0; c < nch; c++)
+        env->stck = nextnode1(env->stck);
+    if (x->verbose)
+        object_post((t_object*)x, "putbuf %s: %ld ch x %ld frames", name->s_name, nch, len);
 }
 
 /* ---------- file loading ---------- */

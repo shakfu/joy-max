@@ -17,7 +17,7 @@ build: reset
 		cmake --build . --config Release
 
 test:
-	@cd build && ctest --output-on-failure -R dsp_graph
+	@cd build && ctest --output-on-failure -R "dsp_graph|joy_lists"
 
 clean:
 	@rm -rf externals/*

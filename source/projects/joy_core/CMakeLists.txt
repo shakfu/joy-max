@@ -84,3 +84,10 @@ if(NOT MSVC)
     )
     target_link_libraries(joycore PUBLIC m)
 endif()
+
+# list helpers for joy~ getbuf/putbuf (no Max dependency)
+target_sources(joycore PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/joy_lists.c")
+
+add_executable(test_joy_lists test_joy_lists.c)
+target_link_libraries(test_joy_lists PRIVATE joycore)
+add_test(NAME joy_lists_tests COMMAND test_joy_lists)

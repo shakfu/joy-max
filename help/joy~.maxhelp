@@ -9,7 +9,7 @@
             "modernui": 1
         },
         "classnamespace": "box",
-        "rect": [ 77.0, 92.0, 1329.0, 774.0 ],
+        "rect": [ 381.0, 115.0, 1329.0, 774.0 ],
         "showrootpatcherontab": 0,
         "showontab": 0,
         "boxes": [
@@ -29,9 +29,8 @@
                             "modernui": 1
                         },
                         "classnamespace": "box",
-                        "rect": [ 77.0, 118.0, 1329.0, 748.0 ],
+                        "rect": [ 381.0, 141.0, 1329.0, 748.0 ],
                         "showontab": 1,
-                        "visible": 1,
                         "boxes": [
                             {
                                 "box": {
@@ -592,6 +591,143 @@
                                     "patching_rect": [ 928.0, 462.0, 215.5, 20.0 ],
                                     "text": "1024 samples: 46.9 Hz at 48 kHz"
                                 }
+                            },
+                            {
+                                "box": {
+                                    "fontface": 1,
+                                    "id": "obj-buf-sec",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 660.0, 496.0, 183.0, 20.0 ],
+                                    "text": "buffer~ access (Joy stack)"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-buf-obj",
+                                    "maxclass": "newobj",
+                                    "numinlets": 1,
+                                    "numoutlets": 2,
+                                    "outlettype": [ "float", "bang" ],
+                                    "patching_rect": [ 660.0, 521.0, 161.0, 22.0 ],
+                                    "text": "buffer~ joyhelp drumLoop.aif"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-buf-objnote",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 830.0, 522.0, 205.0, 20.0 ],
+                                    "text": "double-click to view; putbuf resizes it"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-buf-msg0",
+                                    "maxclass": "message",
+                                    "numinlets": 2,
+                                    "numoutlets": 1,
+                                    "outlettype": [ "" ],
+                                    "patching_rect": [ 660.0, 551.0, 241.5, 22.0 ],
+                                    "text": "0. 6.283185 512 vlinspace [sin] map"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-buf-note0",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 911.5, 552.0, 248.0, 20.0 ],
+                                    "text": "leave a 512-sample sine on the stack"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-buf-msg1",
+                                    "maxclass": "message",
+                                    "numinlets": 2,
+                                    "numoutlets": 1,
+                                    "outlettype": [ "" ],
+                                    "patching_rect": [ 660.0, 581.0, 105.0, 22.0 ],
+                                    "text": "putbuf joyhelp"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-buf-note1",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 775.0, 582.0, 189.5, 20.0 ],
+                                    "text": "pop it into buffer~ joyhelp"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-buf-msg2",
+                                    "maxclass": "message",
+                                    "numinlets": 2,
+                                    "numoutlets": 1,
+                                    "outlettype": [ "" ],
+                                    "patching_rect": [ 660.0, 611.0, 105.0, 22.0 ],
+                                    "text": "getbuf joyhelp"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-buf-note2",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 775.0, 612.0, 209.0, 20.0 ],
+                                    "text": "push the buffer back as a list"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-buf-msg3",
+                                    "maxclass": "message",
+                                    "numinlets": 2,
+                                    "numoutlets": 1,
+                                    "outlettype": [ "" ],
+                                    "patching_rect": [ 660.0, 641.0, 85.5, 22.0 ],
+                                    "text": "[0.5 *] map"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-buf-note3",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 755.5, 642.0, 235.0, 20.0 ],
+                                    "text": "halve it in Joy, then putbuf again"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-buf-msg4",
+                                    "maxclass": "message",
+                                    "numinlets": 2,
+                                    "numoutlets": 1,
+                                    "outlettype": [ "" ],
+                                    "patching_rect": [ 660.0, 671.0, 46.5, 22.0 ],
+                                    "text": "clear"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-buf-note4",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 716.5, 672.0, 137.5, 20.0 ],
+                                    "text": "clear the Joy stack"
+                                }
                             }
                         ],
                         "lines": [
@@ -618,6 +754,41 @@
                                     "destination": [ "obj-joy", 0 ],
                                     "hidden": 1,
                                     "source": [ "obj-biquad", 0 ]
+                                }
+                            },
+                            {
+                                "patchline": {
+                                    "destination": [ "obj-joy", 0 ],
+                                    "hidden": 1,
+                                    "source": [ "obj-buf-msg0", 0 ]
+                                }
+                            },
+                            {
+                                "patchline": {
+                                    "destination": [ "obj-joy", 0 ],
+                                    "hidden": 1,
+                                    "source": [ "obj-buf-msg1", 0 ]
+                                }
+                            },
+                            {
+                                "patchline": {
+                                    "destination": [ "obj-joy", 0 ],
+                                    "hidden": 1,
+                                    "source": [ "obj-buf-msg2", 0 ]
+                                }
+                            },
+                            {
+                                "patchline": {
+                                    "destination": [ "obj-joy", 0 ],
+                                    "hidden": 1,
+                                    "source": [ "obj-buf-msg3", 0 ]
+                                }
+                            },
+                            {
+                                "patchline": {
+                                    "destination": [ "obj-joy", 0 ],
+                                    "hidden": 1,
+                                    "source": [ "obj-buf-msg4", 0 ]
                                 }
                             },
                             {
@@ -859,7 +1030,6 @@
                         "classnamespace": "box",
                         "rect": [ 0.0, 26.0, 1329.0, 748.0 ],
                         "showontab": 1,
-                        "visible": 1,
                         "boxes": [
                             {
                                 "box": {
@@ -1852,7 +2022,6 @@
                         "classnamespace": "box",
                         "rect": [ 0.0, 26.0, 1329.0, 748.0 ],
                         "showontab": 1,
-                        "visible": 1,
                         "boxes": [
                             {
                                 "box": {
@@ -2744,7 +2913,6 @@
                         "classnamespace": "box",
                         "rect": [ 0.0, 26.0, 1329.0, 748.0 ],
                         "showontab": 1,
-                        "visible": 1,
                         "boxes": [
                             {
                                 "box": {
@@ -3194,6 +3362,47 @@
                                     "numoutlets": 0,
                                     "patching_rect": [ 25.0, 678.0, 924.0, 20.0 ],
                                     "text": "inputs: in1..in8  |  units: sr, <x> ms  |  bind: let <name>, let | n1 n2 |  |  params: <number> param <name>  |  N stack values -> N outlets"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "fontface": 1,
+                                    "id": "obj-rh-buf",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 720.0, 370.0, 105.0, 20.0 ],
+                                    "text": "buffer~ access"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-rl-buf0",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 730.0, 393.0, 482.0, 20.0 ],
+                                    "text": "getbuf <name> - push each channel as a list of floats, channel 1 deepest"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-rl-buf1",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 730.0, 413.0, 488.5, 20.0 ],
+                                    "text": "putbuf <name> - pop one list per channel, top = last; resizes the buffer~"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-rl-buf2",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 730.0, 433.0, 436.5, 20.0 ],
+                                    "text": "getbuf then putbuf leaves the buffer unchanged; at most 1M frames"
                                 }
                             }
                         ],

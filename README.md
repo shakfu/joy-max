@@ -14,6 +14,16 @@ Joy language DSP external. Dual mode operation:
 
 - **`bang`** -- re-evaluates the last perform expression.
 
+- **`getbuf <name>`** / **`putbuf <name>`** -- copy a `buffer~` to and from the Joy stack. Other messages run as Joy and keep their results on the stack, so transforms compose across messages:
+
+  ```text
+  getbuf drums        -- push each channel as a list of floats, channel 1 deepest
+  [0.5 *] map         -- Joy code on the top list
+  putbuf drums        -- pop one list per channel (top = last channel) and write it back
+  ```
+
+  `putbuf` resizes the `buffer~` to the lists' length, and checks everything before it changes the stack or the buffer. Both are limited to 1M frames per channel. Values are lists, not Joy vectors: `map`, `vscale` and `v+` take lists.
+
 ### dsp_graph~
 
 Standalone compiled DSP graph external (no Joy dependency). Any message is compiled as an RPN DSP expression.

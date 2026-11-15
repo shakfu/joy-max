@@ -6,6 +6,8 @@
 
 - **Named params**: `<number> param <name>` declares a parameter; the `param <name> <value>` message sets it without recompiling, smoothed over 10 ms. The `params` message sends `param <name> <value>` per param out the info outlet, in the same form the inlet accepts. Runtime values survive a recompile when the default text is unchanged. The message is `param`, not `set`, because `set` is a Joy word and `joy~` passes unknown messages to Joy.
 
+- **`getbuf <name>`** and **`putbuf <name>`** (`joy~`): copy a `buffer~` to and from the Joy stack, one list of floats per channel, channel 1 deepest. `putbuf` resizes the `buffer~` to the data's length, so a generated wavetable is not cut to the old size. The values are lists rather than Joy vectors, because `map`, `vscale` and `v+` reject vectors. The list code is in `joy_core/joy_lists.c`, with no Max dependency, so `make test` now also runs `test_joy_lists`. See `docs/dev/buffers.md`.
+
 - **`param <name> default`** and **`resetparams`** messages (`dsp_graph~`, `joy~`): set one param or every param back to its default, smoothed like a `param` message, then report the restored values on the info outlet, as `params` does, so number boxes can follow. Both also clear the runtime-set mark, so a header param takes a new default on the next re-declaration.
 
 - **Header params**: `def param <name> <number>` declares a param that every compiled expression has and every `def` body can read by name, with no declaration order. It is a form of `def`, not a new message, so `.dsp` files, `undef` and `cleardef` handle it unchanged. Header params resolve after `let`s, `def`s and builtins, and a param cannot take a builtin's or a def's name. This stops a caller's param from replacing a builtin inside a body (`def select mix` with `param mix`). Re-declaring replaces the default; a value set at runtime survives the change. `status` reports the count as `header_params=N`.
@@ -159,7 +161,7 @@
 
 ### Tests
 
-- 54 new tests (113 -> 167): graph slot hand-off and swap stress (run clean under ASan and TSan), params, header params (lookup, validation, re-declaration, loading), param reset, units, scoping, lexical lookup and shadowing, every new node, noise colour ordering, SVF at Q <= 0, prelude `scale`/`smoothstep`/`pluck`, `example_files_compile`, which loads the shipped `prelude.dsp` and `drums.dsp` together and compiles every definition, Euclidean onset positions and rotation, and drum voice level and decay.
+- 54 new tests (113 -> 167), plus `test_joy_lists` (list round trip, `map` on a pushed list, two 1M-sample lists across collections, accepted value types): graph slot hand-off and swap stress (run clean under ASan and TSan), params, header params (lookup, validation, re-declaration, loading), param reset, units, scoping, lexical lookup and shadowing, every new node, noise colour ordering, SVF at Q <= 0, prelude `scale`/`smoothstep`/`pluck`, `example_files_compile`, which loads the shipped `prelude.dsp` and `drums.dsp` together and compiles every definition, Euclidean onset positions and rotation, and drum voice level and decay.
 
 ### Docs
 
