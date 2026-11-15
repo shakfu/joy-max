@@ -1911,7 +1911,57 @@ static int is_ident(const char* s)
     return isalpha((unsigned char)s[0]) || s[0] == '_';
 }
 
+/* names of stateless ops and stateful nodes */
+static int is_builtin(const char* s)
+{
+    for (size_t i = 0; i < DSP_OP_TABLE_LEN; i++)
+        if (strcmp(s, dsp_op_table[i].name) == 0 ||
+            (dsp_op_table[i].alias && strcmp(s, dsp_op_table[i].alias) == 0))
+            return 1;
+    for (size_t i = 0; i < DSP_STATEFUL_TABLE_LEN; i++)
+        if (strcmp(s, dsp_stateful_table[i].name) == 0)
+            return 1;
+    return 0;
+}
+
+static const dsp_param_decl* find_param_decl(const dsp_func_table* ft, const char* name)
+{
+    for (int i = 0; i < ft->param_count; i++)
+        if (strcmp(ft->params[i].name, name) == 0)
+            return &ft->params[i];
+    return NULL;
+}
+
 /* ---- compiler ---- */
+
+static dsp_param* find_param(const dsp_graph* g, const char* name);
+
+/* returns NULL when the graph is full */
+static dsp_param* add_param(dsp_graph* g, const char* name, double v, double sr)
+{
+    if (g->param_count >= DSP_MAX_PARAMS) return NULL;
+    dsp_param* p = &g->params[g->param_count++];
+    strcpy(p->name, name);
+    atomic_init(&p->target, v);
+    p->current = v;
+    p->deflt = v;
+    p->coeff = 1.0 - exp(-1.0 / (DSP_PARAM_SMOOTH_S * sr));
+    return p;
+}
+
+/* one node per param; the compile loop has checked node capacity */
+static dsp_node* param_node(dsp_graph* g, dsp_param* p)
+{
+    for (int i = 0; i < g->node_count; i++)
+        if (g->nodes[i].type == DSP_PARAM && g->nodes[i].state.param.p == p)
+            return &g->nodes[i];
+    dsp_node* nd = &g->nodes[g->node_count++];
+    nd->type = DSP_PARAM;
+    nd->pull = pull_param;
+    nd->n_inputs = 0;
+    nd->state.param.p = p;
+    return nd;
+}
 
 /* Fetch next token, popping tokenizer stack on end-of-body.
  * Leaving a function body discards the let bindings it made. */
@@ -1966,6 +2016,15 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
 
     #define NEXT_TOKEN() tok_next_stacked(tok_stack, &tok_depth, scope_base, &nbindings)
 
+    /* a keyword's name tokens must come from the keyword's own def body */
+    #define NEXT_NAME_TOKEN(dst, depth, kw) do { \
+        (dst) = NEXT_TOKEN(); \
+        if (tok_depth < (depth)) { \
+            set_err(err, errlen, "'%s' at end of def body: name must be in the same body", (kw)); \
+            goto fail; \
+        } \
+    } while(0)
+
     #define PUSH_NODE(nd) do { \
         if (sp >= DSP_MAX_NODES) { \
             set_err(err, errlen, "stack overflow"); \
@@ -2002,6 +2061,18 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
 
     /* every token allocates at most one node; the loop checks capacity first */
     #define ALLOC_NODE() (&g->nodes[g->node_count++])
+
+    /* header params exist before the first token, so order does not matter */
+    if (funcs) {
+        for (int i = 0; i < funcs->param_count; i++) {
+            dsp_param* p = add_param(g, funcs->params[i].name, funcs->params[i].deflt, sr);
+            if (!p) {
+                set_err(err, errlen, "too many params (max %d)", DSP_MAX_PARAMS);
+                goto fail;
+            }
+            p->header = 1;
+        }
+    }
 
     for (;;) {
         dsp_token tok = NEXT_TOKEN();
@@ -2137,12 +2208,15 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
 
         /* let bindings: <expr> let <name>  OR  <exprs> let | n1 n2 ... | */
         if (strcmp(sym, "let") == 0) {
-            dsp_token peek = NEXT_TOKEN();
+            int kw_depth = tok_depth;
+            dsp_token peek;
+            NEXT_NAME_TOKEN(peek, kw_depth, "let");
 
             if (peek.type == TOK_SYMBOL && strcmp(peek.symbol, "|") == 0) {
                 /* multi-name: let | name1 name2 ... | */
                 while (1) {
-                    dsp_token name_tok = NEXT_TOKEN();
+                    dsp_token name_tok;
+                    NEXT_NAME_TOKEN(name_tok, kw_depth, "let");
                     if (name_tok.type == TOK_SYMBOL && strcmp(name_tok.symbol, "|") == 0)
                         break;
                     if (name_tok.type != TOK_SYMBOL || !is_ident(name_tok.symbol)) {
@@ -2180,7 +2254,9 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
 
         /* named runtime parameter: <default> param <name> -- pushes and binds it */
         if (strcmp(sym, "param") == 0) {
-            dsp_token name_tok = NEXT_TOKEN();
+            int kw_depth = tok_depth;
+            dsp_token name_tok;
+            NEXT_NAME_TOKEN(name_tok, kw_depth, "param");
             if (name_tok.type != TOK_SYMBOL || !is_ident(name_tok.symbol)) {
                 set_err(err, errlen, "'param' must be followed by a name");
                 goto fail;
@@ -2202,35 +2278,16 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
             }
             double v = dn->state.constant;
 
-            dsp_node* pn = NULL;
-            for (int i = 0; i < g->node_count; i++) {
-                dsp_node* nd = &g->nodes[i];
-                if (nd->type == DSP_PARAM && strcmp(nd->state.param.p->name, pname) == 0) {
-                    if (nd->state.param.p->deflt != v) {
-                        set_err(err, errlen, "param '%s' redeclared with a different default", pname);
-                        goto fail;
-                    }
-                    pn = nd;
-                    break;
-                }
+            dsp_param* p = find_param(g, pname);
+            if (p && p->deflt != v) {
+                set_err(err, errlen, "param '%s' redeclared with a different default", pname);
+                goto fail;
             }
-            if (!pn) {
-                if (g->param_count >= DSP_MAX_PARAMS) {
-                    set_err(err, errlen, "too many params (max %d)", DSP_MAX_PARAMS);
-                    goto fail;
-                }
-                dsp_param* p = &g->params[g->param_count++];
-                strcpy(p->name, pname);
-                atomic_init(&p->target, v);
-                p->current = v;
-                p->deflt = v;
-                p->coeff = 1.0 - exp(-1.0 / (DSP_PARAM_SMOOTH_S * sr));
-                pn = ALLOC_NODE();
-                pn->type = DSP_PARAM;
-                pn->pull = pull_param;
-                pn->n_inputs = 0;
-                pn->state.param.p = p;
+            if (!p && !(p = add_param(g, pname, v, sr))) {
+                set_err(err, errlen, "too many params (max %d)", DSP_MAX_PARAMS);
+                goto fail;
             }
+            dsp_node* pn = param_node(g, p);
             BIND(pname, pn);
             PUSH_NODE(pn);
             continue;
@@ -2259,9 +2316,10 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
             continue;
         }
 
-        /* let bindings shadow functions and builtins (reverse order for shadowing) */
+        /* let bindings shadow functions and builtins (reverse order for shadowing).
+         * Lexical: a def body sees only its own bindings, not its caller's. */
         int bound = 0;
-        for (int bi = nbindings - 1; bi >= 0; bi--) {
+        for (int bi = nbindings - 1; bi >= scope_base[tok_depth]; bi--) {
             if (strcmp(sym, bindings[bi].name) == 0) {
                 PUSH_NODE(bindings[bi].node);
                 bound = 1;
@@ -2331,11 +2389,18 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
             continue;
         }
 
+        /* header params resolve last: a let, def or builtin wins */
+        if (funcs && find_param_decl(funcs, sym)) {
+            PUSH_NODE(param_node(g, find_param(g, sym)));
+            continue;
+        }
+
         set_err(err, errlen, "unknown token '%s'", sym);
         goto fail;
     }
 
     #undef NEXT_TOKEN
+    #undef NEXT_NAME_TOKEN
     #undef PUSH_NODE
     #undef POP_NODE
     #undef NEED
@@ -2572,7 +2637,32 @@ int dsp_graph_set_param(dsp_graph* g, const char* name, double value)
     dsp_param* p = find_param(g, name);
     if (!p) return 0;
     atomic_store_explicit(&p->target, value, memory_order_relaxed);
+    p->user_set = 1;
     return 1;
+}
+
+static void reset_one(dsp_param* p)
+{
+    atomic_store_explicit(&p->target, p->deflt, memory_order_relaxed);
+    p->user_set = 0;
+}
+
+int dsp_graph_reset_param(dsp_graph* g, const char* name, double* deflt)
+{
+    if (!g || !name) return 0;
+    dsp_param* p = find_param(g, name);
+    if (!p) return 0;
+    reset_one(p);
+    if (deflt) *deflt = p->deflt;
+    return 1;
+}
+
+int dsp_graph_reset_params(dsp_graph* g)
+{
+    if (!g) return 0;
+    for (int i = 0; i < g->param_count; i++)
+        reset_one(&g->params[i]);
+    return g->param_count;
 }
 
 void dsp_graph_inherit_params(dsp_graph* dst, const dsp_graph* src)
@@ -2581,12 +2671,13 @@ void dsp_graph_inherit_params(dsp_graph* dst, const dsp_graph* src)
     for (int i = 0; i < dst->param_count; i++) {
         dsp_param* d = &dst->params[i];
         dsp_param* s = find_param(src, d->name);
-        if (!s || s->deflt != d->deflt)
+        if (!s || (s->deflt != d->deflt && !(d->header && s->user_set)))
             continue;
         /* src->current belongs to the audio thread; start from the target */
         double v = atomic_load_explicit(&s->target, memory_order_relaxed);
         atomic_store_explicit(&d->target, v, memory_order_relaxed);
         d->current = v;
+        d->user_set = s->user_set;
     }
 }
 
@@ -2637,6 +2728,56 @@ void dsp_func_table_init(dsp_func_table* ft)
     if (!ft) return;
     ft->count = 0;
     memset(ft->funcs, 0, sizeof(ft->funcs));
+    ft->param_count = 0;
+    memset(ft->params, 0, sizeof(ft->params));
+}
+
+/* def param <name> <number>: declare a header param, or replace its default */
+static int define_param(dsp_func_table* ft, const char* body, char* err, int errlen)
+{
+    dsp_tokenizer t;
+    tok_init(&t, body);
+    dsp_token nt = tok_next(&t);
+    dsp_token vt = tok_next(&t);
+    dsp_token et = tok_next(&t);
+    if (nt.type != TOK_SYMBOL || !is_ident(nt.symbol) ||
+        vt.type != TOK_NUMBER || et.type != TOK_END) {
+        set_err(err, errlen, "def param: expected '<name> <number>'");
+        return 0;
+    }
+    const char* name = nt.symbol;
+    if (is_reserved(name)) {
+        set_err(err, errlen, "'%s' is reserved", name);
+        return 0;
+    }
+    if (is_builtin(name)) {
+        set_err(err, errlen, "'%s' is a builtin", name);
+        return 0;
+    }
+    if (strlen(name) >= DSP_PARAM_NAME_LEN) {
+        set_err(err, errlen, "param name too long (max %d chars)", DSP_PARAM_NAME_LEN - 1);
+        return 0;
+    }
+    for (int i = 0; i < ft->count; i++) {
+        if (strcmp(ft->funcs[i].name, name) == 0) {
+            set_err(err, errlen, "'%s' is already a def", name);
+            return 0;
+        }
+    }
+    for (int i = 0; i < ft->param_count; i++) {
+        if (strcmp(ft->params[i].name, name) == 0) {
+            ft->params[i].deflt = vt.number;
+            return 1;
+        }
+    }
+    if (ft->param_count >= DSP_MAX_PARAMS) {
+        set_err(err, errlen, "too many params (max %d)", DSP_MAX_PARAMS);
+        return 0;
+    }
+    strcpy(ft->params[ft->param_count].name, name);
+    ft->params[ft->param_count].deflt = vt.number;
+    ft->param_count++;
+    return 1;
 }
 
 int dsp_func_define(dsp_func_table* ft, const char* name, const char* body,
@@ -2644,8 +2785,15 @@ int dsp_func_define(dsp_func_table* ft, const char* name, const char* body,
 {
     if (!ft || !name || !body) return 0;
 
+    if (strcmp(name, "param") == 0)
+        return define_param(ft, body, err, errlen);
+
     if (is_reserved(name)) {
         set_err(err, errlen, "'%s' is reserved", name);
+        return 0;
+    }
+    if (find_param_decl(ft, name)) {
+        set_err(err, errlen, "'%s' is already a param", name);
         return 0;
     }
 
@@ -2693,6 +2841,14 @@ int dsp_func_undef(dsp_func_table* ft, const char* name)
             return 1;
         }
     }
+    for (int i = 0; i < ft->param_count; i++) {
+        if (strcmp(ft->params[i].name, name) == 0) {
+            for (int j = i; j < ft->param_count - 1; j++)
+                ft->params[j] = ft->params[j + 1];
+            ft->param_count--;
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -2700,6 +2856,7 @@ void dsp_func_clear(dsp_func_table* ft)
 {
     if (!ft) return;
     ft->count = 0;
+    ft->param_count = 0;
 }
 
 int dsp_func_load_text(dsp_func_table* ft, const char* text,

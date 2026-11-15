@@ -6,6 +6,15 @@
 
 - **Named params**: `<number> param <name>` declares a parameter; the `param <name> <value>` message sets it without recompiling, smoothed over 10 ms. The `params` message sends `param <name> <value>` per param out the info outlet, in the same form the inlet accepts. Runtime values survive a recompile when the default text is unchanged. The message is `param`, not `set`, because `set` is a Joy word and `joy~` passes unknown messages to Joy.
 
+- **`param <name> default`** and **`resetparams`** messages (`dsp_graph~`, `joy~`): set one param or every param back to its default, smoothed like a `param` message, then report the restored values on the info outlet, as `params` does, so number boxes can follow. Both also clear the runtime-set mark, so a header param takes a new default on the next re-declaration.
+
+- **Header params**: `def param <name> <number>` declares a param that every compiled expression has and every `def` body can read by name, with no declaration order. It is a form of `def`, not a new message, so `.dsp` files, `undef` and `cleardef` handle it unchanged. Header params resolve after `let`s, `def`s and builtins, and a param cannot take a builtin's or a def's name. This stops a caller's param from replacing a builtin inside a body (`def select mix` with `param mix`). Re-declaring replaces the default; a value set at runtime survives the change. `status` reports the count as `header_params=N`.
+
+  ```text
+  def param freq 440
+  def voice freq sawbl 2000 0.7 ladder
+  ```
+
 - **Units**: `sr` pushes the sample rate; `ms` converts milliseconds to samples. Both fold at compile time.
 
 - **Sample-accurate feedback nodes**: `comb` (signal delay fb damp) and `allpass` (signal delay gain). `fbread`/`fbwrite` loops are delayed by one vector, which cannot tune a resonator; these keep the loop inside one node.
@@ -92,6 +101,18 @@
 
 - **SVF with Q <= 0**: `k = 1/q` became inf or negative, so `svfhp` and `svfnotch` output NaN at Q = 0, and a negative Q diverged. Q is now floored at 0.01.
 
+- **`let` or `param` at the end of a `def` body** took its name from the caller: with `def f 5 let`, `f x` bound `x` in the caller's scope. The name lookahead crossed the body's end. This is now a compile error.
+
+- **`joy~` buffer mode with fewer values than outlets** reported "not enough values on stack" and put the one value on the last outlet. `perform 0. 6.283185 512 vlinspace [sin] map` into `[joy~ 1 2]` failed this way. Values now fill outlets from the left and the rest are silent, as in DSP mode.
+
+- **`joy~` buffer over-read**: the audio thread reads every channel up to the longest channel's length, but the silence filled in for a missing value was one vector long, and a shorter list kept its own length. A 1024-sample wavetable at vector size 512 read 512 doubles past a heap buffer. Every channel now has the common length: shorter lists and vectors are zero-padded, and scalars fill it.
+
+- **`joy~` buffer swap race**: buffer mode swaps two output buffers, and the next `perform` frees the inactive one. A block that loaded a buffer before a swap could still be reading it, so two `perform`s within one block freed memory in use. The message thread now waits for that block to end after each swap, using an epoch counter as `dsp_graph_slot` does. Phase reset moved to the audio thread for the same reason: a block that started before the swap stored a phase for the old length over the reset, and a shorter new buffer was then read past its end. `has_perform`, which the audio thread also reads, is now atomic.
+
+- **`joy~` whole floats in Joy code**: Max writes a whole float atom as `0.`, which Joy reads as `0` followed by its `.` statement terminator. `perform 0. 6.283185 512 vlinspace [sin] map` ran `0`, then failed on `vlinspace` with two arguments, and nothing played. Typing `0.0` does not help, since Max stores it as the same atom. Float atoms are now converted one at a time, and one ending in `.` gets a `0`; symbols are not rewritten.
+
+- **`joy~` console messages** printed the prefix twice (`joy~: joy~: ...`), since `object_error` and `object_post` already add the object name.
+
 - **Duplicate `fbwrite`**: two writers on one bus silently kept the last. This is now a compile error.
 
 ### Changed (breaking)
@@ -105,6 +126,15 @@
 
   Migrate by leaving the value on the stack: `def mkosc 440 sinosc`, then `mkosc let osc osc osc +`.
 
+- **`let` scope is lexical.** A `def` body sees only its own `let` and inline `param` names, plus header params. Before, it also saw its caller's, so a body's free name changed meaning with the call site:
+
+  ```text
+  def inner x
+  5 let x inner              -- before: compiles to 5; now: unknown token 'x'
+  ```
+
+  Migrate by passing the value on the stack: `def inner let x x`. All `def`s in `examples/`, `patchers/` and `help/` already do. This matches the vendored Joy, whose `let`, `match` and `cases` became lexical in the same release.
+
 - **Name lookup order** is now keywords, `let` bindings, `def`s, builtins. Before, builtins won, so `let sin` compiled but never resolved; now it shadows `sin`.
 
 - **Keywords are reserved.** `let`, `param`, `sr`, `ms`, the stack words, `inN`, `fbreadN` and `fbwriteN` cannot be bound with `let` or defined with `def`. Before, this compiled and the name was unreachable.
@@ -112,6 +142,8 @@
 - **`let` takes an identifier.** A single-name `let` must be followed by a name starting with a letter or `_`; `let +` is rejected.
 
 ### Changed
+
+- Vendored Joy (`source/projects/joy`) updated to upstream `a7c26ac`: `let`, `match` and `cases` substitute values into the body instead of rebinding the global symbol table. See `source/projects/joy/doc/dev/lexical-let.md`.
 
 - **`pink`** uses Paul Kellet's refined filter instead of 3-row Voss-McCartney, which was only roughly -3 dB/octave.
 
@@ -127,11 +159,11 @@
 
 ### Tests
 
-- 38 new tests (113 -> 151): graph slot hand-off and swap stress (run clean under ASan and TSan), params, units, scoping and shadowing, every new node, noise colour ordering, SVF at Q <= 0, prelude `scale`/`smoothstep`/`pluck`, `example_files_compile`, which loads the shipped `prelude.dsp` and `drums.dsp` together and compiles every definition, Euclidean onset positions and rotation, and drum voice level and decay.
+- 54 new tests (113 -> 167): graph slot hand-off and swap stress (run clean under ASan and TSan), params, header params (lookup, validation, re-declaration, loading), param reset, units, scoping, lexical lookup and shadowing, every new node, noise colour ordering, SVF at Q <= 0, prelude `scale`/`smoothstep`/`pluck`, `example_files_compile`, which loads the shipped `prelude.dsp` and `drums.dsp` together and compiles every definition, Euclidean onset positions and rotation, and drum voice level and decay.
 
 ### Docs
 
-- `help/dsp_graph~.new.maxhelp` and `help/joy~.new.maxhelp`: copies of the help patches with an added column covering the new tokens, params and the `params` message. The `joy~` copy also updates the token list in `[p reference]`. The originals are unchanged.
+- `help/dsp_graph~.new.maxhelp` and `help/joy~.new.maxhelp`: copies of the help patches with an added column covering the new tokens, params and the `params` message. The `joy~` copy also updates the token list in `[p reference]`. Both copies have a "Header params" group (`def param`, a `def` that reads it, `undef`) and the `param freq default` and `resetparams` messages. The originals are unchanged. `README.md` documents header params and both reset messages.
 
 - `patchers/dsp_cmds.txt` and `patchers/README.md`: entries 36-68 for the same examples, including drums.
 

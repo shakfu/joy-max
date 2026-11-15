@@ -1404,10 +1404,10 @@
      "patching_rect": [
       140.0,
       1375.0,
-      1150.0,
+      1350.0,
       20.0
      ],
-     "text": "inputs: in1..in8, numbers | params: <number> param <name> | units: sr, <x> ms | Multi-output: N stack values -> N outlets | Args: dsp_graph~ <num_in> <num_out> [file.dsp] (default 1 1, max 8)"
+     "text": "inputs: in1..in8, numbers | params: <number> param <name>, def param <name> <number> | units: sr, <x> ms | Multi-output: N stack values -> N outlets | Args: dsp_graph~ <num_in> <num_out> [file.dsp] (default 1 1, max 8)"
     }
    },
    {
@@ -2328,7 +2328,7 @@
      "numoutlets": 0,
      "patching_rect": [
       640.0,
-      1061.0,
+      1214.0,
       560.0,
       20.0
      ],
@@ -2346,7 +2346,7 @@
      ],
      "patching_rect": [
       640.0,
-      1086.0,
+      1239.0,
       105.0,
       22.0
      ],
@@ -2361,7 +2361,7 @@
      "numoutlets": 0,
      "patching_rect": [
       755.0,
-      1087.0,
+      1240.0,
       455.0,
       20.0
      ],
@@ -2379,7 +2379,7 @@
      ],
      "patching_rect": [
       640.0,
-      1116.0,
+      1269.0,
       144.0,
       22.0
      ],
@@ -2394,7 +2394,7 @@
      "numoutlets": 0,
      "patching_rect": [
       794.0,
-      1117.0,
+      1270.0,
       416.0,
       20.0
      ],
@@ -2412,7 +2412,7 @@
      ],
      "patching_rect": [
       640.0,
-      1146.0,
+      1299.0,
       163.5,
       22.0
      ],
@@ -2427,7 +2427,7 @@
      "numoutlets": 0,
      "patching_rect": [
       813.5,
-      1147.0,
+      1300.0,
       396.5,
       20.0
      ],
@@ -2445,7 +2445,7 @@
      ],
      "patching_rect": [
       640.0,
-      1176.0,
+      1329.0,
       833.0,
       22.0
      ],
@@ -2460,7 +2460,7 @@
      "numoutlets": 0,
      "patching_rect": [
       1483.0,
-      1177.0,
+      1330.0,
       -273.0,
       20.0
      ],
@@ -2478,7 +2478,7 @@
      ],
      "patching_rect": [
       640.0,
-      1206.0,
+      1359.0,
       690.0,
       22.0
      ],
@@ -2493,7 +2493,7 @@
      "numoutlets": 0,
      "patching_rect": [
       1340.0,
-      1207.0,
+      1360.0,
       -130.0,
       20.0
      ],
@@ -2511,7 +2511,7 @@
      ],
      "patching_rect": [
       640.0,
-      1236.0,
+      1389.0,
       261.0,
       22.0
      ],
@@ -2526,7 +2526,7 @@
      "numoutlets": 0,
      "patching_rect": [
       911.0,
-      1237.0,
+      1390.0,
       299.0,
       20.0
      ],
@@ -2545,7 +2545,7 @@
       424.0,
       20.0
      ],
-     "text": "param <name> <value> - set a named param without recompiling"
+     "text": "param <name> <value> | default - set or restore one param"
     }
    },
    {
@@ -2557,10 +2557,223 @@
      "patching_rect": [
       140.0,
       1267.0,
-      424.0,
+      482.0,
       20.0
      ],
-     "text": "params - list param names and values on the info outlet"
+     "text": "params - list params on the info outlet | resetparams - restore defaults"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-hp-sec",
+     "maxclass": "comment",
+     "numinlets": 1,
+     "numoutlets": 0,
+     "patching_rect": [
+      640.0,
+      1061.0,
+      560.0,
+      20.0
+     ],
+     "text": "Header params (def param) -- declared once, read by any def body"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-hp-msg0",
+     "maxclass": "message",
+     "numinlets": 2,
+     "numoutlets": 1,
+     "outlettype": [
+      ""
+     ],
+     "patching_rect": [
+      640.0,
+      1086.0,
+      131.0,
+      22.0
+     ],
+     "text": "def param freq 440"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-hp-note0",
+     "maxclass": "comment",
+     "numinlets": 1,
+     "numoutlets": 0,
+     "patching_rect": [
+      781.0,
+      1087.0,
+      429.0,
+      20.0
+     ],
+     "text": "declare a header param: every expression has it"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-hp-msg1",
+     "maxclass": "message",
+     "numinlets": 2,
+     "numoutlets": 1,
+     "outlettype": [
+      ""
+     ],
+     "patching_rect": [
+      640.0,
+      1116.0,
+      287.0,
+      22.0
+     ],
+     "text": "def voice freq sawbl 1500 0.7 ladder 0.3 *"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-hp-note1",
+     "maxclass": "comment",
+     "numinlets": 1,
+     "numoutlets": 0,
+     "patching_rect": [
+      937.0,
+      1117.0,
+      273.0,
+      20.0
+     ],
+     "text": "a def body reads freq by name"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-hp-msg2",
+     "maxclass": "message",
+     "numinlets": 2,
+     "numoutlets": 1,
+     "outlettype": [
+      ""
+     ],
+     "patching_rect": [
+      640.0,
+      1146.0,
+      46.5,
+      22.0
+     ],
+     "text": "voice"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-hp-note2",
+     "maxclass": "comment",
+     "numinlets": 1,
+     "numoutlets": 0,
+     "patching_rect": [
+      696.5,
+      1147.0,
+      513.5,
+      20.0
+     ],
+     "text": "no declaration in the expression; param freq 220 still sets it"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-hp-msg3",
+     "maxclass": "message",
+     "numinlets": 2,
+     "numoutlets": 1,
+     "outlettype": [
+      ""
+     ],
+     "patching_rect": [
+      640.0,
+      1176.0,
+      79.0,
+      22.0
+     ],
+     "text": "undef freq"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-hp-note3",
+     "maxclass": "comment",
+     "numinlets": 1,
+     "numoutlets": 0,
+     "patching_rect": [
+      729.0,
+      1177.0,
+      481.0,
+      20.0
+     ],
+     "text": "remove it (cleardef removes all defs and params)"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-rp-msg",
+     "maxclass": "message",
+     "numinlets": 2,
+     "numoutlets": 1,
+     "outlettype": [
+      ""
+     ],
+     "patching_rect": [
+      758.5,
+      717.0,
+      85.5,
+      22.0
+     ],
+     "text": "resetparams"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-rp-note",
+     "maxclass": "comment",
+     "numinlets": 1,
+     "numoutlets": 0,
+     "patching_rect": [
+      854.0,
+      718.0,
+      356.0,
+      20.0
+     ],
+     "text": "restore every param to its default (smoothed)"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-pd-msg",
+     "maxclass": "message",
+     "numinlets": 2,
+     "numoutlets": 1,
+     "outlettype": [
+      ""
+     ],
+     "patching_rect": [
+      720.0,
+      747.0,
+      131.0,
+      22.0
+     ],
+     "text": "param freq default"
+    }
+   },
+   {
+    "box": {
+     "id": "obj-pd-note",
+     "maxclass": "comment",
+     "numinlets": 1,
+     "numoutlets": 0,
+     "patching_rect": [
+      861.0,
+      748.0,
+      349.0,
+      20.0
+     ],
+     "text": "restore one param to its default"
     }
    }
   ],
@@ -3541,6 +3754,84 @@
      "hidden": 1,
      "source": [
       "obj-new-msg39",
+      0
+     ]
+    }
+   },
+   {
+    "patchline": {
+     "destination": [
+      "obj-dg",
+      0
+     ],
+     "hidden": 1,
+     "source": [
+      "obj-hp-msg0",
+      0
+     ]
+    }
+   },
+   {
+    "patchline": {
+     "destination": [
+      "obj-dg",
+      0
+     ],
+     "hidden": 1,
+     "source": [
+      "obj-hp-msg1",
+      0
+     ]
+    }
+   },
+   {
+    "patchline": {
+     "destination": [
+      "obj-dg",
+      0
+     ],
+     "hidden": 1,
+     "source": [
+      "obj-hp-msg2",
+      0
+     ]
+    }
+   },
+   {
+    "patchline": {
+     "destination": [
+      "obj-dg",
+      0
+     ],
+     "hidden": 1,
+     "source": [
+      "obj-hp-msg3",
+      0
+     ]
+    }
+   },
+   {
+    "patchline": {
+     "destination": [
+      "obj-dg",
+      0
+     ],
+     "hidden": 1,
+     "source": [
+      "obj-rp-msg",
+      0
+     ]
+    }
+   },
+   {
+    "patchline": {
+     "destination": [
+      "obj-dg",
+      0
+     ],
+     "hidden": 1,
+     "source": [
+      "obj-pd-msg",
       0
      ]
     }

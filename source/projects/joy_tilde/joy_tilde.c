@@ -20,7 +20,9 @@
  *    perform <expr>       -- tries DSP compile first, falls back to Joy eval
  *    dsp <expr>           -- compile RPN expression to native DSP graph (no fallback)
  *    param <name> <value> -- set a named DSP graph param without recompiling
+ *    param <name> default -- restore one param to its default
  *    params               -- list params: "param <name> <value>" on info outlet
+ *    resetparams          -- set every param to its default, then list them
  *    stop                 -- silence (both modes)
  *
  *  Usage:
@@ -59,7 +61,7 @@ typedef struct _joy_tilde {
     long        vector_size;
 
     char        perform_code[JOY_TILDE_CODE_BUF];
-    int         has_perform;
+    atomic_int  has_perform;                   /* read by perform64 */
 
     /*
      * Double-buffered output: Joy writes to back buffer on message thread,
@@ -68,7 +70,9 @@ typedef struct _joy_tilde {
     double*     out_buf[2][JOY_TILDE_MAX_IO]; /* [buf_index][channel] */
     long        out_len[2];                    /* samples per channel */
     atomic_int  active_buf;                    /* which buffer audio reads */
-    long        phase;                         /* playback position */
+    atomic_uint buf_epoch;                     /* odd while perform64 reads a buffer */
+    atomic_int  phase_reset;                   /* set by a swap; perform64 restarts at 0 */
+    long        phase;                         /* playback position (audio thread) */
 
     /* DSP graph mode: compiled expression graph for real-time processing */
     dsp_graph_slot slot;
@@ -97,6 +101,7 @@ static void  joy_tilde_bang(t_joy_tilde* x);
 static void  joy_tilde_stop(t_joy_tilde* x);
 static void  joy_tilde_param(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv);
 static void  joy_tilde_params(t_joy_tilde* x);
+static void  joy_tilde_resetparams(t_joy_tilde* x);
 static void  joy_tilde_clear(t_joy_tilde* x);
 static void  joy_tilde_status(t_joy_tilde* x);
 static void  joy_tilde_def(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv);
@@ -116,6 +121,7 @@ static void  tilde_io_on_error(void* user_data, JoyResult result,
 static void  joy_tilde_init_context(t_joy_tilde* x);
 static void  joy_tilde_eval_perform(t_joy_tilde* x, const char* code);
 static long  joy_tilde_read_stack_to_buffers(t_joy_tilde* x, int buf_idx);
+static t_max_err joy_tilde_gettext(long argc, t_atom* argv, long* textsize, char** text);
 static long  joy_tilde_read_list_to_buffer(pEnv env, Index list,
                                             double* buf, long max_len);
 
@@ -141,6 +147,7 @@ void ext_main(void* r)
     class_addmethod(c, (method)joy_tilde_stop,      "stop",     0);
     class_addmethod(c, (method)joy_tilde_param,     "param",    A_GIMME, 0);
     class_addmethod(c, (method)joy_tilde_params,    "params",   0);
+    class_addmethod(c, (method)joy_tilde_resetparams, "resetparams", 0);
     class_addmethod(c, (method)joy_tilde_clear,     "clear",    0);
     class_addmethod(c, (method)joy_tilde_status,    "status",   0);
     class_addmethod(c, (method)joy_tilde_def,       "def",      A_GIMME, 0);
@@ -185,12 +192,14 @@ static void* joy_tilde_new(t_symbol* s, long argc, t_atom* argv)
         outlet_new((t_object*)x, "signal");
 
     x->perform_code[0] = '\0';
-    x->has_perform     = 0;
+    atomic_store(&x->has_perform, 0);
     x->sample_rate     = 44100.0;
     x->vector_size     = 64;
     x->last_error[0]   = '\0';
     x->phase           = 0;
     atomic_store(&x->active_buf, 0);
+    atomic_store(&x->buf_epoch, 0u);
+    atomic_store(&x->phase_reset, 0);
 
     /* zero buffer pointers */
     for (int b = 0; b < 2; b++) {
@@ -265,12 +274,12 @@ static void joy_tilde_dsp64(t_joy_tilde* x, t_object* dsp64, short* count,
         if (new_graph) {
             joy_tilde_install(x, new_graph);
         } else {
-            object_error((t_object*)x, "joy~: DSP recompile failed: %s", dsp_err);
+            object_error((t_object*)x, "DSP recompile failed: %s", dsp_err);
         }
     }
 
     if (x->verbose)
-        object_post((t_object*)x, "joy~: dsp64 sr=%.0f vs=%ld in=%ld out=%ld",
+        object_post((t_object*)x, "dsp64 sr=%.0f vs=%ld in=%ld out=%ld",
                     samplerate, maxvectorsize, x->num_inputs, x->num_outputs);
 
     object_method(dsp64, gensym("dsp_add64"), x, joy_tilde_perform64, 0, NULL);
@@ -298,16 +307,21 @@ static void joy_tilde_perform64(t_joy_tilde* x, t_object* dsp64,
     (void)ins;
     (void)numins;
 
+    atomic_fetch_add(&x->buf_epoch, 1u);       /* odd: reading a buffer */
     int buf_idx = atomic_load(&x->active_buf);
     long buf_len = x->out_len[buf_idx];
 
-    if (!x->has_perform || buf_len <= 0) {
+    if (!atomic_load(&x->has_perform) || buf_len <= 0) {
         for (long ch = 0; ch < numouts; ch++)
             memset(outs[ch], 0, sampleframes * sizeof(double));
+        atomic_fetch_add(&x->buf_epoch, 1u);
         return;
     }
 
+    /* a block that started before a swap stores a phase for the old length */
     long phase = x->phase;
+    if (atomic_exchange(&x->phase_reset, 0) || phase >= buf_len)
+        phase = 0;
 
     for (long ch = 0; ch < numouts; ch++) {
         double* src = x->out_buf[buf_idx][ch];
@@ -327,6 +341,7 @@ static void joy_tilde_perform64(t_joy_tilde* x, t_object* dsp64,
     /* advance phase (wrap around buffer length) */
     phase = (phase + sampleframes) % buf_len;
     x->phase = phase;
+    atomic_fetch_add(&x->buf_epoch, 1u);       /* even: done */
 }
 
 /* ---------- message handlers ---------- */
@@ -337,24 +352,23 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
         return;
 
     if (!x->ctx) {
-        object_error((t_object*)x, "joy~: no interpreter context");
+        object_error((t_object*)x, "no interpreter context");
         return;
     }
 
     /* check for "perform" message */
     if (s == gensym("perform")) {
         if (argc < 1) {
-            object_error((t_object*)x, "joy~: perform requires Joy code");
+            object_error((t_object*)x, "perform requires Joy code");
             return;
         }
 
         /* convert atoms to text */
         long textsize = 0;
         char* text = NULL;
-        t_max_err err = atom_gettext(argc, argv, &textsize, &text,
-                                      OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE);
+        t_max_err err = joy_tilde_gettext(argc, argv, &textsize, &text);
         if (err != MAX_ERR_NONE || !textsize || !text) {
-            object_error((t_object*)x, "joy~: failed to convert atoms to text");
+            object_error((t_object*)x, "failed to convert atoms to text");
             if (text)
                 sysmem_freeptr(text);
             return;
@@ -372,9 +386,9 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
         if (new_graph) {
             /* DSP compile succeeded -- use graph mode */
             joy_tilde_install(x, new_graph);
-            x->has_perform = 1;
+            atomic_store(&x->has_perform, 1);
             if (x->verbose)
-                object_post((t_object*)x, "joy~: perform -> DSP graph (%d nodes)",
+                object_post((t_object*)x, "perform -> DSP graph (%d nodes)",
                             new_graph->node_count);
             sysmem_freeptr(text);
             return;
@@ -385,7 +399,7 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
 
         if (x->verbose)
             object_post((t_object*)x,
-                "joy~: perform -> Joy fallback (DSP: %s)", dsp_err);
+                "perform -> Joy fallback (DSP: %s)", dsp_err);
 
         joy_tilde_eval_perform(x, text);
         sysmem_freeptr(text);
@@ -409,10 +423,9 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
     long total = copy + offset;
     long textsize = 0;
     char* text = NULL;
-    t_max_err err = atom_gettext(total, atoms, &textsize, &text,
-                                  OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE);
+    t_max_err err = joy_tilde_gettext(total, atoms, &textsize, &text);
     if (err != MAX_ERR_NONE || !textsize || !text) {
-        object_error((t_object*)x, "joy~: failed to convert atoms to text");
+        object_error((t_object*)x, "failed to convert atoms to text");
         if (text)
             sysmem_freeptr(text);
         return;
@@ -420,7 +433,7 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
 
     size_t len = strlen(text);
     if (len + 3 > JOY_TILDE_CODE_BUF) {
-        object_error((t_object*)x, "joy~: code too long");
+        object_error((t_object*)x, "code too long");
         sysmem_freeptr(text);
         return;
     }
@@ -441,7 +454,7 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
 static void joy_tilde_bang(t_joy_tilde* x)
 {
     if (x->perform_code[0] == '\0') {
-        object_error((t_object*)x, "joy~: no perform code set");
+        object_error((t_object*)x, "no perform code set");
         return;
     }
 
@@ -474,16 +487,15 @@ static void joy_tilde_dsp_msg(t_joy_tilde* x, t_symbol* s, long argc, t_atom* ar
     (void)s;
 
     if (argc < 1) {
-        object_error((t_object*)x, "joy~: dsp requires an expression");
+        object_error((t_object*)x, "dsp requires an expression");
         return;
     }
 
     long textsize = 0;
     char* text = NULL;
-    t_max_err err = atom_gettext(argc, argv, &textsize, &text,
-                                  OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE);
+    t_max_err err = joy_tilde_gettext(argc, argv, &textsize, &text);
     if (err != MAX_ERR_NONE || !textsize || !text) {
-        object_error((t_object*)x, "joy~: failed to convert atoms to text");
+        object_error((t_object*)x, "failed to convert atoms to text");
         if (text)
             sysmem_freeptr(text);
         return;
@@ -500,40 +512,56 @@ static void joy_tilde_dsp_msg(t_joy_tilde* x, t_symbol* s, long argc, t_atom* ar
     sysmem_freeptr(text);
 
     if (!new_graph) {
-        object_error((t_object*)x, "joy~: dsp compile error: %s", dsp_err);
+        object_error((t_object*)x, "dsp compile error: %s", dsp_err);
         return;
     }
 
     joy_tilde_install(x, new_graph);
-    x->has_perform = 1;
+    atomic_store(&x->has_perform, 1);
 
     if (x->verbose)
-        object_post((t_object*)x, "joy~: DSP graph compiled (%d nodes)",
+        object_post((t_object*)x, "DSP graph compiled (%d nodes)",
                     new_graph->node_count);
 }
 
 static void joy_tilde_stop(t_joy_tilde* x)
 {
     dsp_slot_replace(&x->slot, NULL);
-    x->has_perform = 0;
+    atomic_store(&x->has_perform, 0);
     x->perform_code[0] = '\0';
-    x->phase = 0;
+    atomic_store(&x->phase_reset, 1);
     if (x->verbose)
-        object_post((t_object*)x, "joy~: stopped (output silence)");
+        object_post((t_object*)x, "stopped (output silence)");
 }
 
 /* param <name> <value> -- set a named param on the live DSP graph */
 static void joy_tilde_param(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
 {
     (void)s;
+    long t1 = argc == 2 ? atom_gettype(argv + 1) : A_NOTHING;
+    int is_default = t1 == A_SYM && atom_getsym(argv + 1) == gensym("default");
     if (argc != 2 || atom_gettype(argv) != A_SYM ||
-        (atom_gettype(argv + 1) != A_FLOAT && atom_gettype(argv + 1) != A_LONG)) {
-        object_error((t_object*)x, "joy~: param expects <name> <value>");
+        (t1 != A_FLOAT && t1 != A_LONG && !is_default)) {
+        object_error((t_object*)x, "param expects <name> <value> or <name> default");
         return;
     }
     const char* name = atom_getsym(argv)->s_name;
-    if (!dsp_graph_set_param(dsp_slot_get(&x->slot), name, atom_getfloat(argv + 1)))
-        object_error((t_object*)x, "joy~: param '%s' not found", name);
+    dsp_graph* g = dsp_slot_get(&x->slot);
+    if (is_default) {
+        /* report the restored value so UI objects can follow, as resetparams does */
+        double v;
+        if (!dsp_graph_reset_param(g, name, &v)) {
+            object_error((t_object*)x, "param '%s' not found", name);
+            return;
+        }
+        t_atom av[2];
+        atom_setsym(av, gensym(name));
+        atom_setfloat(av + 1, v);
+        outlet_anything(x->info_outlet, gensym("param"), 2, av);
+        return;
+    }
+    if (!dsp_graph_set_param(g, name, atom_getfloat(argv + 1)))
+        object_error((t_object*)x, "param '%s' not found", name);
 }
 
 /* params -- post each param and send "param <name> <value>" out the info outlet */
@@ -541,12 +569,12 @@ static void joy_tilde_params(t_joy_tilde* x)
 {
     dsp_graph* g = dsp_slot_get(&x->slot);
     if (!g || g->param_count == 0) {
-        object_post((t_object*)x, "joy~: no params");
+        object_post((t_object*)x, "no params");
         return;
     }
     for (int i = 0; i < g->param_count; i++) {
         double v = atomic_load_explicit(&g->params[i].target, memory_order_relaxed);
-        object_post((t_object*)x, "joy~: param %s %g", g->params[i].name, v);
+        object_post((t_object*)x, "param %s %g", g->params[i].name, v);
         t_atom av[2];
         atom_setsym(av, gensym(g->params[i].name));
         atom_setfloat(av + 1, v);
@@ -559,18 +587,26 @@ static void joy_tilde_clear(t_joy_tilde* x)
     if (x->ctx)
         joy_stack_clear(x->ctx);
     if (x->verbose)
-        object_post((t_object*)x, "joy~: stack cleared");
+        object_post((t_object*)x, "stack cleared");
+}
+
+/* resetparams -- defaults back, then report them so UI objects can follow */
+static void joy_tilde_resetparams(t_joy_tilde* x)
+{
+    dsp_graph_reset_params(dsp_slot_get(&x->slot));
+    joy_tilde_params(x);
 }
 
 static void joy_tilde_status(t_joy_tilde* x)
 {
     int buf_idx = atomic_load(&x->active_buf);
     object_post((t_object*)x,
-        "joy~ status: sr=%.0f vs=%ld in=%ld out=%ld buf=%ld mode=%s perform=%s",
+        "joy~ status: sr=%.0f vs=%ld in=%ld out=%ld buf=%ld mode=%s perform=%s funcs=%d header_params=%d",
         x->sample_rate, x->vector_size, x->num_inputs, x->num_outputs,
         x->out_len[buf_idx],
         dsp_slot_get(&x->slot) ? "dsp-graph" : "buffer",
-        x->has_perform ? "active" : "(none)");
+        atomic_load(&x->has_perform) ? "active" : "(none)",
+        x->funcs.count, x->funcs.param_count);
 
     if (x->ctx) {
         object_post((t_object*)x,
@@ -593,31 +629,30 @@ static void joy_tilde_def(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
     (void)s;
 
     if (argc < 2) {
-        object_error((t_object*)x, "joy~: def requires a name and body");
+        object_error((t_object*)x, "def requires a name and body");
         return;
     }
 
     if (atom_gettype(argv) != A_SYM) {
-        object_error((t_object*)x, "joy~: def: first argument must be a name");
+        object_error((t_object*)x, "def: first argument must be a name");
         return;
     }
     const char* name = atom_getsym(argv)->s_name;
 
     long textsize = 0;
     char* text = NULL;
-    t_max_err err = atom_gettext(argc - 1, argv + 1, &textsize, &text,
-                                  OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE);
+    t_max_err err = joy_tilde_gettext(argc - 1, argv + 1, &textsize, &text);
     if (err != MAX_ERR_NONE || !textsize || !text) {
-        object_error((t_object*)x, "joy~: def: failed to convert body to text");
+        object_error((t_object*)x, "def: failed to convert body to text");
         if (text) sysmem_freeptr(text);
         return;
     }
 
     char def_err[JOY_TILDE_ERR_BUF];
     if (!dsp_func_define(&x->funcs, name, text, def_err, JOY_TILDE_ERR_BUF))
-        object_error((t_object*)x, "joy~: def: %s", def_err);
+        object_error((t_object*)x, "def: %s", def_err);
     else if (x->verbose)
-        object_post((t_object*)x, "joy~: defined '%s' = %s", name, text);
+        object_post((t_object*)x, "defined '%s' = %s", name, text);
 
     sysmem_freeptr(text);
 }
@@ -625,16 +660,16 @@ static void joy_tilde_def(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
 static void joy_tilde_undef(t_joy_tilde* x, t_symbol* s)
 {
     if (!dsp_func_undef(&x->funcs, s->s_name))
-        object_error((t_object*)x, "joy~: undef: '%s' not found", s->s_name);
+        object_error((t_object*)x, "undef: '%s' not found", s->s_name);
     else if (x->verbose)
-        object_post((t_object*)x, "joy~: undefined '%s'", s->s_name);
+        object_post((t_object*)x, "undefined '%s'", s->s_name);
 }
 
 static void joy_tilde_cleardef(t_joy_tilde* x)
 {
     dsp_func_clear(&x->funcs);
     if (x->verbose)
-        object_post((t_object*)x, "joy~: all functions cleared");
+        object_post((t_object*)x, "all functions cleared");
 }
 
 /* ---------- I/O callbacks ---------- */
@@ -686,7 +721,7 @@ static void joy_tilde_init_context(t_joy_tilde* x)
 
     x->ctx = joy_create(&config);
     if (!x->ctx) {
-        object_error((t_object*)x, "joy~: failed to create interpreter context");
+        object_error((t_object*)x, "failed to create interpreter context");
         return;
     }
 
@@ -717,7 +752,7 @@ static void joy_tilde_eval_perform(t_joy_tilde* x, const char* code)
     char buf[JOY_TILDE_CODE_BUF];
     size_t len = strlen(code);
     if (len + 3 > sizeof(buf)) {
-        object_error((t_object*)x, "joy~: code too long");
+        object_error((t_object*)x, "code too long");
         return;
     }
     memcpy(buf, code, len);
@@ -727,7 +762,7 @@ static void joy_tilde_eval_perform(t_joy_tilde* x, const char* code)
 
     JoyResult result = joy_eval_string_keep(x->ctx, buf);
     if (result != JOY_OK) {
-        object_error((t_object*)x, "joy~: evaluation failed: %s",
+        object_error((t_object*)x, "evaluation failed: %s",
                      joy_result_string(result));
         return;
     }
@@ -740,128 +775,172 @@ static void joy_tilde_eval_perform(t_joy_tilde* x, const char* code)
     long n = joy_tilde_read_stack_to_buffers(x, back);
     if (n <= 0) {
         object_error((t_object*)x,
-            "joy~: no vector/list output on stack (got 0 samples)");
+            "no vector/list output on stack (got 0 samples)");
         return;
     }
 
     /* swap: audio thread will pick up the new buffer next block */
     atomic_store(&x->active_buf, back);
-    x->phase = 0;
-    x->has_perform = 1;
+    atomic_store(&x->phase_reset, 1);
+    atomic_store(&x->has_perform, 1);
+
+    /* A block that loaded the old buffer may still be reading it, and the
+     * next perform frees it. If the epoch is odd, wait for that block to end. */
+    unsigned e = atomic_load(&x->buf_epoch);
+    if (e & 1u)
+        while (atomic_load(&x->buf_epoch) == e)
+            ;
 
     if (x->verbose)
-        object_post((t_object*)x, "joy~: buffer ready, %ld samples x %ld ch",
+        object_post((t_object*)x, "buffer ready, %ld samples x %ld ch",
                     n, x->num_outputs);
 }
 
 /*
- * Read output channels from Joy stack into the specified buffer set.
- * Top of stack = last output channel (or the only channel).
+ * Read output channels from the Joy stack into the specified buffer set.
+ * The top min(k, outputs) of k stack values fill outlets from the left, top
+ * of stack rightmost, as dsp_graph_process does; other outlets are silent.
+ * Every channel gets the same length, the longest list or vector (one vector
+ * if all are scalars): perform64 reads each channel up to out_len.
  * Returns the number of samples per channel, or 0 on failure.
  */
 static long joy_tilde_read_stack_to_buffers(t_joy_tilde* x, int buf_idx)
 {
     pEnv env = joy_get_env(x->ctx);
-    long result_len = 0;
+    long nout = x->num_outputs;
 
-    for (long ch = x->num_outputs - 1; ch >= 0; ch--) {
-        if (!env->stck) {
-            object_error((t_object*)x,
-                "joy~: not enough values on stack for %ld outputs", x->num_outputs);
-            /* fill remaining channels with silence */
-            for (long c = ch; c >= 0; c--) {
-                if (!x->out_buf[buf_idx][c]) {
-                    x->out_buf[buf_idx][c] = (double*)sysmem_newptr(
-                        x->vector_size * sizeof(double));
-                }
-                if (x->out_buf[buf_idx][c])
-                    memset(x->out_buf[buf_idx][c], 0,
-                           x->vector_size * sizeof(double));
-            }
-            if (result_len == 0)
-                result_len = x->vector_size;
-            break;
-        }
+    Index vals[JOY_TILDE_MAX_IO];          /* vals[0] = top of stack */
+    long  lens[JOY_TILDE_MAX_IO];          /* 0 for a scalar */
+    long  k = 0;
+    for (Index st = env->stck; st && k < nout; st = nextnode1(st))
+        vals[k++] = st;
+    if (k == 0)
+        return 0;
 
-        Index top = env->stck;
-        int typ = nodetype(top);
+    /* pass 1: check types and find the common length; nothing changes yet */
+    long len = 0;
+    for (long i = 0; i < k; i++) {
+        int typ = nodetype(vals[i]);
         long n = 0;
-
         if (typ == LIST_) {
-            /* count list length first */
-            Index node = nodevalue(top).lis;
-            long count = 0;
-            Index tmp = node;
-            while (tmp && count < JOY_TILDE_MAX_BUF_LEN) {
-                count++;
-                POP(tmp);
-            }
-
-            /* allocate or resize buffer */
-            if (x->out_buf[buf_idx][ch])
-                sysmem_freeptr(x->out_buf[buf_idx][ch]);
-            x->out_buf[buf_idx][ch] = (double*)sysmem_newptr(count * sizeof(double));
-            if (!x->out_buf[buf_idx][ch]) {
-                object_error((t_object*)x, "joy~: allocation failed");
+            for (Index t = nodevalue(vals[i]).lis; t && n < JOY_TILDE_MAX_BUF_LEN; POP(t))
+                n++;
+            if (n == 0) {
+                object_error((t_object*)x, "empty list on stack");
                 return 0;
             }
-
-            n = joy_tilde_read_list_to_buffer(env, node,
-                                               x->out_buf[buf_idx][ch], count);
-
         } else if (typ == VECTOR_) {
-            VectorData* v = nodevalue(top).vec;
+            VectorData* v = nodevalue(vals[i]).vec;
             if (!v || v->len <= 0) {
-                object_error((t_object*)x, "joy~: empty vector on stack");
-                env->stck = nextnode1(env->stck);
-                continue;
-            }
-            n = v->len;
-            if (x->out_buf[buf_idx][ch])
-                sysmem_freeptr(x->out_buf[buf_idx][ch]);
-            x->out_buf[buf_idx][ch] = (double*)sysmem_newptr(n * sizeof(double));
-            if (!x->out_buf[buf_idx][ch]) {
-                object_error((t_object*)x, "joy~: allocation failed");
+                object_error((t_object*)x, "empty vector on stack");
                 return 0;
             }
-            memcpy(x->out_buf[buf_idx][ch], v->data, n * sizeof(double));
-
-        } else if (typ == FLOAT_ || typ == INTEGER_) {
-            /* scalar: fill one vector_size block */
-            double val = (typ == FLOAT_) ? nodevalue(top).dbl
-                                         : (double)nodevalue(top).num;
-            n = x->vector_size;
-            if (x->out_buf[buf_idx][ch])
-                sysmem_freeptr(x->out_buf[buf_idx][ch]);
-            x->out_buf[buf_idx][ch] = (double*)sysmem_newptr(n * sizeof(double));
-            if (!x->out_buf[buf_idx][ch]) {
-                object_error((t_object*)x, "joy~: allocation failed");
-                return 0;
-            }
-            for (long i = 0; i < n; i++)
-                x->out_buf[buf_idx][ch][i] = val;
-
-        } else {
+            n = v->len < JOY_TILDE_MAX_BUF_LEN ? v->len : JOY_TILDE_MAX_BUF_LEN;
+        } else if (typ != FLOAT_ && typ != INTEGER_) {
             object_error((t_object*)x,
-                "joy~: unexpected type %d on stack (expected list/vector/number)", typ);
-            env->stck = nextnode1(env->stck);
-            continue;
+                "unexpected type %d on stack (expected list/vector/number)", typ);
+            return 0;
         }
+        lens[i] = n;
+        if (n > len)
+            len = n;
+    }
+    if (len == 0)
+        len = x->vector_size;
 
-        if (result_len == 0)
-            result_len = n;
-        else if (n != result_len)
+    /* pass 2: one zeroed buffer of len per outlet, then fill */
+    for (long ch = 0; ch < nout; ch++) {
+        if (x->out_buf[buf_idx][ch])
+            sysmem_freeptr(x->out_buf[buf_idx][ch]);
+        double* b = (double*)sysmem_newptr(len * sizeof(double));
+        x->out_buf[buf_idx][ch] = b;
+        if (!b) {
+            object_error((t_object*)x, "allocation failed");
+            return 0;
+        }
+        memset(b, 0, len * sizeof(double));
+        if (ch >= k)
+            continue;
+
+        long i = k - 1 - ch;               /* the deepest value goes left */
+        Index v = vals[i];
+        int typ = nodetype(v);
+        if (typ == LIST_) {
+            joy_tilde_read_list_to_buffer(env, nodevalue(v).lis, b, lens[i]);
+        } else if (typ == VECTOR_) {
+            memcpy(b, nodevalue(v).vec->data, lens[i] * sizeof(double));
+        } else {
+            double val = typ == FLOAT_ ? nodevalue(v).dbl : (double)nodevalue(v).num;
+            for (long j = 0; j < len; j++)
+                b[j] = val;
+        }
+        if (lens[i] && lens[i] < len)
             object_post((t_object*)x,
-                "joy~: channel %ld has %ld samples (expected %ld)", ch, n, result_len);
-
-        env->stck = nextnode1(env->stck);
+                "channel %ld has %ld samples, padded to %ld with silence", ch + 1, lens[i], len);
     }
 
-    x->out_len[buf_idx] = result_len;
-    return result_len;
+    for (long i = 0; i < k; i++)
+        env->stck = nextnode1(env->stck);
+    x->out_len[buf_idx] = len;
+    return len;
 }
 
-/* ---------- helpers ---------- */
+/*
+ * atom_gettext for Joy source. Max writes a whole float as "0.", which Joy
+ * reads as 0 followed by its "." terminator, so such a float gets a "0".
+ * Atoms are converted one at a time so symbols are never rewritten.
+ * Free *text with sysmem_freeptr. *textsize is 0 when argc is 0.
+ */
+static t_max_err joy_tilde_gettext(long argc, t_atom* argv, long* textsize, char** text)
+{
+    *text = NULL;
+    *textsize = 0;
+    long cap = 64;
+    long len = 0;
+    char* out = (char*)sysmem_newptr(cap);
+    if (!out)
+        return MAX_ERR_OUT_OF_MEM;
+    out[0] = '\0';
+
+    for (long i = 0; i < argc; i++) {
+        long n = 0;
+        char* piece = NULL;
+        t_max_err err = atom_gettext(1, argv + i, &n, &piece,
+                                     OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE);
+        if (err != MAX_ERR_NONE || !piece) {
+            if (piece)
+                sysmem_freeptr(piece);
+            sysmem_freeptr(out);
+            return err != MAX_ERR_NONE ? err : MAX_ERR_GENERIC;
+        }
+        long plen = (long)strlen(piece);
+        int pad = atom_gettype(argv + i) == A_FLOAT && plen > 0 && piece[plen - 1] == '.';
+        long need = len + 1 + plen + pad + 1;          /* separator, piece, pad, NUL */
+        if (need > cap) {
+            while (cap < need)
+                cap *= 2;
+            char* grown = (char*)sysmem_resizeptr(out, cap);
+            if (!grown) {
+                sysmem_freeptr(piece);
+                sysmem_freeptr(out);
+                return MAX_ERR_OUT_OF_MEM;
+            }
+            out = grown;
+        }
+        if (len)
+            out[len++] = ' ';
+        memcpy(out + len, piece, plen);
+        len += plen;
+        if (pad)
+            out[len++] = '0';
+        out[len] = '\0';
+        sysmem_freeptr(piece);
+    }
+
+    *text = out;
+    *textsize = len ? len + 1 : 0;
+    return MAX_ERR_NONE;
+}
 
 /*
  * Read a linked list of numeric nodes into a double buffer.
@@ -897,13 +976,13 @@ static void joy_tilde_load_file(t_joy_tilde* x, const char* filename)
     strncpy(fullname, filename, MAX_PATH_CHARS - 1);
     fullname[MAX_PATH_CHARS - 1] = '\0';
     if (locatefile_extended(fullname, &path, &type, NULL, 0)) {
-        object_error((t_object*)x, "joy~: file not found: %s", filename);
+        object_error((t_object*)x, "file not found: %s", filename);
         return;
     }
 
     t_filehandle fh;
     if (path_opensysfile(fullname, path, &fh, READ_PERM)) {
-        object_error((t_object*)x, "joy~: cannot open: %s", filename);
+        object_error((t_object*)x, "cannot open: %s", filename);
         return;
     }
 
@@ -912,7 +991,7 @@ static void joy_tilde_load_file(t_joy_tilde* x, const char* filename)
     char* buf = sysmem_newptr(size + 1);
     if (!buf) {
         sysfile_close(fh);
-        object_error((t_object*)x, "joy~: allocation failed for: %s", filename);
+        object_error((t_object*)x, "allocation failed for: %s", filename);
         return;
     }
     sysfile_read(fh, &size, buf);
@@ -924,9 +1003,9 @@ static void joy_tilde_load_file(t_joy_tilde* x, const char* filename)
     sysmem_freeptr(buf);
 
     if (n < 0)
-        object_error((t_object*)x, "joy~: load error: %s", err);
+        object_error((t_object*)x, "load error: %s", err);
     else
-        object_post((t_object*)x, "joy~: loaded %d definitions from %s", n, filename);
+        object_post((t_object*)x, "loaded %d definitions from %s", n, filename);
 }
 
 static void joy_tilde_load(t_joy_tilde* x, t_symbol* s)

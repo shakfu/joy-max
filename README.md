@@ -86,7 +86,9 @@ Bindings shadow functions and builtins. A binding made inside a function body en
 ```text
 440 param freq sinosc 0.3 param amp *
 param freq 220            -- message to dsp_graph~ or joy~
+param freq default        -- restore one param to its default
 params                    -- list params: "param <name> <value>" on the info outlet
+resetparams               -- restore every param to its default, then list them as params does
 ```
 
 - Values change smoothly (10 ms one-pole), so there is no zipper noise.
@@ -94,6 +96,29 @@ params                    -- list params: "param <name> <value>" on the info out
 - A recompile keeps a param's runtime value if its default text is unchanged. Editing the default resets it.
 
 - Declaring the same name twice with the same default reuses one param.
+
+- The name is local, like a `let` name: a `def` body cannot read its caller's inline param.
+
+#### Header params
+
+`def param <name> <number>` declares a param for every expression the object compiles. Any `def` body can read it by name. Put declarations at the top of a `.dsp` file:
+
+```text
+def param freq 440
+def param cut 2000
+def param amp 0.3
+def voice freq sawbl cut 0.7 ladder amp *
+```
+
+Then `voice` compiles with no declaration in the expression.
+
+- `params` lists header params even when the expression does not use them.
+
+- Header params resolve last: a `let`, `def` or builtin of the same name wins. Declaring a param with a builtin's or a def's name is an error, and so is defining a def with a param's name.
+
+- Re-declaring replaces the default. A value set with the `param` message survives the change; an unset param takes the new default on the next compile.
+
+- Declarations take effect on the next compile, like `def`.
 
 ### Units
 
@@ -114,9 +139,11 @@ def osc2 dup 1.003 * sinosc swap sinosc + 0.5 *
 
 - `def <name> <body>` -- define a function
 
-- `undef <name>` -- remove a function
+- `def param <name> <number>` -- declare a header param (see Params)
 
-- `cleardef` -- remove all functions
+- `undef <name>` -- remove a function or header param
+
+- `cleardef` -- remove all functions and header params
 
 ### File Loading
 

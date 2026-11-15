@@ -2324,6 +2324,69 @@ TEST(def_let_scoped) {
     PASS();
 }
 
+TEST(def_let_lexical) {
+    /* a def body does not see its caller's let or param names */
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    dsp_func_define(&ft, "inner", "x", NULL, 0);
+    dsp_func_define(&ft, "outer", "5 let x inner", NULL, 0);
+    char err[DSP_ERR_BUF];
+    ASSERT(try_compile("outer", &ft, err) == NULL);
+    ASSERT(strstr(err, "unknown token 'x'") != NULL);
+    ASSERT(try_compile("5 let x inner", &ft, err) == NULL);
+    ASSERT(strstr(err, "unknown token 'x'") != NULL);
+    ASSERT(try_compile("5 param x inner", &ft, err) == NULL);
+    ASSERT(strstr(err, "unknown token 'x'") != NULL);
+    PASS();
+}
+
+TEST(def_trailing_keyword_fails) {
+    /* a let or param at the end of a body must not take a caller token as its name */
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    dsp_func_define(&ft, "f", "5 let", NULL, 0);
+    dsp_func_define(&ft, "g", "5 let |", NULL, 0);
+    dsp_func_define(&ft, "h", "5 6 let | a", NULL, 0);
+    dsp_func_define(&ft, "p", "5 param", NULL, 0);
+    char err[DSP_ERR_BUF];
+    const char* cases[] = { "f x x", "g x |", "h b |", "p x" };
+    for (int i = 0; i < 4; i++) {
+        ASSERT(try_compile(cases[i], &ft, err) == NULL);
+        ASSERT(strstr(err, "at end of def body") != NULL);
+    }
+    PASS();
+}
+
+TEST(def_complete_let_still_works) {
+    /* a let whose names all sit in the body still compiles */
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    dsp_func_define(&ft, "f", "5 6 let | a b | a b +", NULL, 0);
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("f", &ft, err);
+    ASSERT(g != NULL);
+    double out[VS];
+    run_blocks(g, NULL, out, 1);
+    ASSERT_NEAR(out[0], 11.0, 1e-12);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(def_let_caller_restored) {
+    /* after a call returns, the caller's bindings are visible again */
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    dsp_func_define(&ft, "three", "3", NULL, 0);
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("100 let x three x +", &ft, err);
+    ASSERT(g != NULL);
+    double out[VS];
+    run_blocks(g, NULL, out, 1);
+    ASSERT_NEAR(out[0], 103.0, 1e-12);
+    dsp_graph_free(g);
+    PASS();
+}
+
 /* ==== A2: params ==== */
 
 TEST(param_default_and_binding) {
@@ -2386,6 +2449,249 @@ TEST(param_inherit) {
     ASSERT_NEAR(out[0], 222.0, 1e-9);
     dsp_graph_free(a);
     dsp_graph_free(b);
+    PASS();
+}
+
+/* ==== header params (def param) ==== */
+
+/* compile expr against ft, run one block, return out[0] */
+static double eval_first(const char* expr, const dsp_func_table* ft, int* ok)
+{
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile(expr, ft, err);
+    *ok = g != NULL;
+    if (!g) return 0.0;
+    double out[VS];
+    run_blocks(g, NULL, out, 1);
+    dsp_graph_free(g);
+    return out[0];
+}
+
+TEST(header_param_visible_in_def) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    ASSERT(dsp_func_define(&ft, "param", "freq 440", NULL, 0));
+    ASSERT(dsp_func_define(&ft, "twice", "freq 2 *", NULL, 0));
+    int ok;
+    ASSERT_NEAR(eval_first("freq", &ft, &ok), 440.0, 1e-12);
+    ASSERT(ok);
+    /* no declaration in the expression: order cannot matter */
+    ASSERT_NEAR(eval_first("twice", &ft, &ok), 880.0, 1e-12);
+    ASSERT(ok);
+    PASS();
+}
+
+TEST(header_param_one_object) {
+    /* top level, def body and inline param all reach one param */
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    dsp_func_define(&ft, "param", "freq 440", NULL, 0);
+    dsp_func_define(&ft, "f", "freq", NULL, 0);
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("freq f + 440 param freq +", &ft, err);
+    ASSERT(g != NULL);
+    ASSERT(g->param_count == 1);
+    ASSERT(dsp_graph_set_param(g, "freq", 100.0) == 1);
+    double out[VS];
+    run_blocks(g, NULL, out, (int)(0.5 * SR / VS));
+    ASSERT_NEAR(out[VS - 1], 300.0, 1e-6);
+    dsp_graph_free(g);
+    /* an inline default that disagrees is an error, as for inline params */
+    ASSERT(try_compile("500 param freq", &ft, err) == NULL);
+    ASSERT(strstr(err, "different default") != NULL);
+    PASS();
+}
+
+TEST(header_param_listed_unused) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    dsp_func_define(&ft, "param", "amp 0.3", NULL, 0);
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("1", &ft, err);
+    ASSERT(g != NULL);
+    ASSERT(g->param_count == 1);
+    ASSERT(strcmp(g->params[0].name, "amp") == 0);
+    ASSERT(dsp_graph_set_param(g, "amp", 0.5) == 1);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(header_param_lookup_order) {
+    /* a local let shadows a header param; a param never shadows a builtin */
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    dsp_func_define(&ft, "param", "freq 440", NULL, 0);
+    int ok;
+    ASSERT_NEAR(eval_first("5 let freq freq", &ft, &ok), 5.0, 1e-12);
+    ASSERT(ok);
+    char err[DSP_ERR_BUF];
+    ASSERT(dsp_func_define(&ft, "param", "mix 0.5", err, DSP_ERR_BUF) == 0);
+    ASSERT(strstr(err, "builtin") != NULL);
+    ASSERT(dsp_func_define(&ft, "param", "lerp 0.5", err, DSP_ERR_BUF) == 0);
+    ASSERT(dsp_func_define(&ft, "param", "sinosc 1", err, DSP_ERR_BUF) == 0);
+    PASS();
+}
+
+TEST(header_param_body_validation) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    char err[DSP_ERR_BUF];
+    const char* bad[] = { "freq", "freq sinosc", "freq 440 3", "440", "440 freq", "" };
+    for (int i = 0; i < 6; i++) {
+        ASSERT(dsp_func_define(&ft, "param", bad[i], err, DSP_ERR_BUF) == 0);
+        ASSERT(strstr(err, "expected '<name> <number>'") != NULL);
+    }
+    ASSERT(dsp_func_define(&ft, "param", "dup 1", err, DSP_ERR_BUF) == 0);
+    ASSERT(strstr(err, "reserved") != NULL);
+    ASSERT(dsp_func_define(&ft, "param", "lo -1.5", err, DSP_ERR_BUF) == 1);
+    ASSERT(ft.param_count == 1 && ft.params[0].deflt == -1.5);
+    PASS();
+}
+
+TEST(param_reset_to_defaults) {
+    /* header and inline params return to their defaults, smoothed */
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    dsp_func_define(&ft, "param", "freq 440", NULL, 0);
+    char err[DSP_ERR_BUF];
+    dsp_graph* a = try_compile("freq 2 param amp +", &ft, err);
+    ASSERT(a != NULL);
+    double out[VS];
+    dsp_graph_set_param(a, "freq", 100.0);
+    dsp_graph_set_param(a, "amp", 5.0);
+    run_blocks(a, NULL, out, (int)(0.5 * SR / VS));
+    ASSERT_NEAR(out[VS - 1], 105.0, 1e-6);
+    ASSERT(dsp_graph_reset_params(a) == 2);
+    run_blocks(a, NULL, out, 1);
+    ASSERT(out[0] > 105.0 && out[0] < 442.0);   /* moving, not jumped */
+    run_blocks(a, NULL, out, (int)(0.5 * SR / VS));
+    ASSERT_NEAR(out[VS - 1], 442.0, 1e-6);
+    /* the set mark is gone: a new header default now applies */
+    dsp_func_define(&ft, "param", "freq 220", NULL, 0);
+    dsp_graph* b = try_compile("freq", &ft, err);
+    ASSERT(b != NULL);
+    dsp_graph_inherit_params(b, a);
+    run_blocks(b, NULL, out, 1);
+    ASSERT_NEAR(out[0], 220.0, 1e-9);
+    ASSERT(dsp_graph_reset_params(NULL) == 0);
+    dsp_graph_free(a);
+    dsp_graph_free(b);
+    PASS();
+}
+
+TEST(param_reset_one) {
+    /* only the named param returns to its default */
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("440 param freq 2 param amp +", NULL, err);
+    ASSERT(g != NULL);
+    dsp_graph_set_param(g, "freq", 100.0);
+    dsp_graph_set_param(g, "amp", 5.0);
+    double d = 0.0;
+    ASSERT(dsp_graph_reset_param(g, "freq", &d) == 1);
+    ASSERT(d == 440.0);
+    ASSERT(g->params[0].user_set == 0 && g->params[1].user_set == 1);
+    double out[VS];
+    run_blocks(g, NULL, out, (int)(0.5 * SR / VS));
+    ASSERT_NEAR(out[VS - 1], 445.0, 1e-6);
+    ASSERT(dsp_graph_reset_param(g, "nope", &d) == 0);
+    ASSERT(dsp_graph_reset_param(g, "amp", NULL) == 1);
+    ASSERT(dsp_graph_reset_param(NULL, "amp", NULL) == 0);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(header_param_number_text) {
+    /* number spellings Max's atom-to-text conversion may produce */
+    const char* bodies[] = { "freq 440", "freq 440.", "freq 440.000000", "freq  440.0 ", "freq 4.4e2" };
+    for (int i = 0; i < 5; i++) {
+        dsp_func_table ft;
+        dsp_func_table_init(&ft);
+        ASSERT(dsp_func_define(&ft, "param", bodies[i], NULL, 0) == 1);
+        ASSERT(ft.params[0].deflt == 440.0);
+    }
+    PASS();
+}
+
+TEST(header_param_def_name_clash) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    char err[DSP_ERR_BUF];
+    dsp_func_define(&ft, "tone", "sinosc", NULL, 0);
+    ASSERT(dsp_func_define(&ft, "param", "tone 1", err, DSP_ERR_BUF) == 0);
+    ASSERT(strstr(err, "already a def") != NULL);
+    dsp_func_define(&ft, "param", "freq 440", NULL, 0);
+    ASSERT(dsp_func_define(&ft, "freq", "440", err, DSP_ERR_BUF) == 0);
+    ASSERT(strstr(err, "already a param") != NULL);
+    PASS();
+}
+
+TEST(header_param_redeclare) {
+    /* a new default replaces the old; a runtime-set value survives it */
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    dsp_func_define(&ft, "param", "freq 440", NULL, 0);
+    dsp_func_define(&ft, "param", "cut 2000", NULL, 0);
+    char err[DSP_ERR_BUF];
+    dsp_graph* a = try_compile("freq cut +", &ft, err);
+    ASSERT(a != NULL);
+    dsp_graph_set_param(a, "freq", 300.0);
+    ASSERT(dsp_func_define(&ft, "param", "freq 220", NULL, 0));
+    ASSERT(dsp_func_define(&ft, "param", "cut 1000", NULL, 0));
+    ASSERT(ft.param_count == 2);
+    dsp_graph* b = try_compile("freq cut +", &ft, err);
+    ASSERT(b != NULL);
+    ASSERT(b->params[0].deflt == 220.0);
+    dsp_graph_inherit_params(b, a);
+    /* freq was set -> 300; cut was not -> new default 1000 */
+    double out[VS];
+    run_blocks(b, NULL, out, 1);
+    ASSERT_NEAR(out[0], 1300.0, 1e-9);
+    /* the set state carries forward through a further recompile */
+    ASSERT(dsp_func_define(&ft, "param", "freq 110", NULL, 0));
+    dsp_graph* c = try_compile("freq", &ft, err);
+    ASSERT(c != NULL);
+    dsp_graph_inherit_params(c, b);
+    run_blocks(c, NULL, out, 1);
+    ASSERT_NEAR(out[0], 300.0, 1e-9);
+    dsp_graph_free(a);
+    dsp_graph_free(b);
+    dsp_graph_free(c);
+    PASS();
+}
+
+TEST(header_param_undef_clear) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    dsp_func_define(&ft, "param", "freq 440", NULL, 0);
+    dsp_func_define(&ft, "param", "amp 0.3", NULL, 0);
+    dsp_func_define(&ft, "tone", "freq sinosc", NULL, 0);
+    char err[DSP_ERR_BUF];
+    ASSERT(dsp_func_undef(&ft, "freq") == 1);
+    ASSERT(ft.param_count == 1 && strcmp(ft.params[0].name, "amp") == 0);
+    ASSERT(try_compile("tone", &ft, err) == NULL);
+    ASSERT(strstr(err, "unknown token 'freq'") != NULL);
+    dsp_func_clear(&ft);
+    ASSERT(ft.param_count == 0 && ft.count == 0);
+    PASS();
+}
+
+TEST(header_param_load_text) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    char err[DSP_ERR_BUF];
+    const char* text =
+        "# voice\n"
+        "def param freq 440\n"
+        "def param cut 2000\n"
+        "def param amp 0.3\n"
+        "def voice freq sawbl cut 0.7 ladder amp *\n";
+    ASSERT(dsp_func_load_text(&ft, text, err, DSP_ERR_BUF) == 4);
+    ASSERT(ft.param_count == 3 && ft.count == 1);
+    dsp_graph* g = try_compile("voice", &ft, err);
+    ASSERT(g != NULL);
+    ASSERT(g->param_count == 3);
+    dsp_graph_free(g);
+    ASSERT(dsp_func_load_text(&ft, "def param freq\n", err, DSP_ERR_BUF) == -1);
     PASS();
 }
 
@@ -3075,10 +3381,26 @@ int main(void)
     run_test_def_shadows_builtin();
     run_test_def_reserved_name_fails();
     run_test_def_let_scoped();
+    run_test_def_let_lexical();
+    run_test_def_let_caller_restored();
+    run_test_def_trailing_keyword_fails();
+    run_test_def_complete_let_still_works();
     run_test_param_default_and_binding();
     run_test_param_set_smooths_to_target();
     run_test_param_reuse_and_conflict();
     run_test_param_inherit();
+    run_test_header_param_visible_in_def();
+    run_test_header_param_one_object();
+    run_test_header_param_listed_unused();
+    run_test_header_param_lookup_order();
+    run_test_header_param_body_validation();
+    run_test_header_param_number_text();
+    run_test_param_reset_to_defaults();
+    run_test_param_reset_one();
+    run_test_header_param_def_name_clash();
+    run_test_header_param_redeclare();
+    run_test_header_param_undef_clear();
+    run_test_header_param_load_text();
     run_test_units_sr_ms();
     run_test_stack_nip_tuck_dup2();
     run_test_math_tan_atan_atan2_hypot();

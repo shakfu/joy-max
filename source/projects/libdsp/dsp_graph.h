@@ -139,6 +139,8 @@ typedef struct {
     double          current;        /* smoothed value (audio thread only) */
     double          deflt;          /* default from the expression text */
     double          coeff;          /* one-pole smoothing coefficient */
+    int             header;         /* declared by 'def param' (message thread only) */
+    int             user_set;       /* set by dsp_graph_set_param (message thread only) */
 } dsp_param;
 
 typedef struct dsp_node {
@@ -304,9 +306,17 @@ typedef struct {
     char body[DSP_FUNC_BODY_LEN];
 } dsp_function;
 
+/* header param declared by 'def param <name> <default>' */
 typedef struct {
-    dsp_function funcs[DSP_MAX_FUNCTIONS];
-    int          count;
+    char   name[DSP_PARAM_NAME_LEN];
+    double deflt;
+} dsp_param_decl;
+
+typedef struct {
+    dsp_function   funcs[DSP_MAX_FUNCTIONS];
+    int            count;
+    dsp_param_decl params[DSP_MAX_PARAMS];
+    int            param_count;
 } dsp_func_table;
 
 /* ---- API ---- */
@@ -340,8 +350,20 @@ void dsp_graph_free(dsp_graph* g);
 int dsp_graph_set_param(dsp_graph* g, const char* name, double value);
 
 /*
+ * Set one param back to its default, smoothed like a set, and clear its
+ * runtime-set mark. Message thread. Returns 1 if found, 0 otherwise; on
+ * success writes the default to *deflt when deflt is not NULL.
+ */
+int dsp_graph_reset_param(dsp_graph* g, const char* name, double* deflt);
+
+/* dsp_graph_reset_param for every param. Returns the number of params. */
+int dsp_graph_reset_params(dsp_graph* g);
+
+/*
  * Copy parameter values from src into same-named params of dst whose
  * default is unchanged. Keeps runtime-set values across a recompile.
+ * A header param (def param) also keeps a runtime-set value when its
+ * default changed.
  */
 void dsp_graph_inherit_params(dsp_graph* dst, const dsp_graph* src);
 
@@ -356,6 +378,9 @@ int        dsp_slot_process(dsp_graph_slot* s,
 
 /*
  * Compile-time function table management.
+ * dsp_func_define with name "param" and body "<name> <number>" declares a
+ * header param instead: every compiled graph has it, and def bodies see it.
+ * Re-declaring replaces the default. undef and clear cover both kinds.
  */
 void dsp_func_table_init(dsp_func_table* ft);
 int  dsp_func_define(dsp_func_table* ft, const char* name, const char* body,
@@ -366,6 +391,7 @@ void dsp_func_clear(dsp_func_table* ft);
 /*
  * Load definitions from a text buffer (file contents).
  * Each non-blank, non-comment line must be: def <name> <body...>
+ * or: def param <name> <number>
  * Lines starting with '#' (after optional whitespace) are comments.
  * Returns number of defs loaded, or -1 on error (message in err).
  */

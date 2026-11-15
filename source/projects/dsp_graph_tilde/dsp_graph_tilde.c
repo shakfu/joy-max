@@ -16,7 +16,9 @@
  *  Messages:
  *    <expr>    -- compile and run RPN expression (anything/list handler)
  *    param <name> <value> -- set a named param without recompiling
+ *    param <name> default -- restore one param to its default
  *    params    -- list params: "param <name> <value>" per param on info outlet
+ *    resetparams -- set every param to its default, then list them as params does
  *    stop      -- silence, free graph
  *    status    -- post info to Max console + info outlet
  */
@@ -66,6 +68,7 @@ static void  dg_anything(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* a
 static void  dg_stop(t_dsp_graph_tilde* x);
 static void  dg_param(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* argv);
 static void  dg_params(t_dsp_graph_tilde* x);
+static void  dg_resetparams(t_dsp_graph_tilde* x);
 static void  dg_status(t_dsp_graph_tilde* x);
 static void  dg_def(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* argv);
 static void  dg_undef(t_dsp_graph_tilde* x, t_symbol* s);
@@ -93,6 +96,7 @@ void ext_main(void* r)
     class_addmethod(c, (method)dg_stop,      "stop",     0);
     class_addmethod(c, (method)dg_param,     "param",    A_GIMME, 0);
     class_addmethod(c, (method)dg_params,    "params",   0);
+    class_addmethod(c, (method)dg_resetparams, "resetparams", 0);
     class_addmethod(c, (method)dg_status,    "status",   0);
     class_addmethod(c, (method)dg_def,       "def",      A_GIMME, 0);
     class_addmethod(c, (method)dg_undef,     "undef",    A_SYM, 0);
@@ -303,11 +307,11 @@ static void dg_stop(t_dsp_graph_tilde* x)
 static void dg_status(t_dsp_graph_tilde* x)
 {
     object_post((t_object*)x,
-        "status: sr=%.0f vs=%ld in=%ld out=%ld nodes=%d active=%s funcs=%d",
+        "status: sr=%.0f vs=%ld in=%ld out=%ld nodes=%d active=%s funcs=%d header_params=%d",
         x->sample_rate, x->vector_size, x->num_inputs, x->num_outputs,
         dsp_slot_get(&x->slot) ? dsp_slot_get(&x->slot)->node_count : 0,
         x->active ? "yes" : "no",
-        x->funcs.count);
+        x->funcs.count, x->funcs.param_count);
 
     t_atom atoms[4];
     atom_setfloat(atoms + 0, (float)x->sample_rate);
@@ -321,13 +325,29 @@ static void dg_status(t_dsp_graph_tilde* x)
 static void dg_param(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* argv)
 {
     (void)s;
+    long t1 = argc == 2 ? atom_gettype(argv + 1) : A_NOTHING;
+    int is_default = t1 == A_SYM && atom_getsym(argv + 1) == gensym("default");
     if (argc != 2 || atom_gettype(argv) != A_SYM ||
-        (atom_gettype(argv + 1) != A_FLOAT && atom_gettype(argv + 1) != A_LONG)) {
-        object_error((t_object*)x, "param: expected <name> <value>");
+        (t1 != A_FLOAT && t1 != A_LONG && !is_default)) {
+        object_error((t_object*)x, "param: expected <name> <value> or <name> default");
         return;
     }
     const char* name = atom_getsym(argv)->s_name;
-    if (!dsp_graph_set_param(dsp_slot_get(&x->slot), name, atom_getfloat(argv + 1)))
+    dsp_graph* g = dsp_slot_get(&x->slot);
+    if (is_default) {
+        /* report the restored value so UI objects can follow, as resetparams does */
+        double v;
+        if (!dsp_graph_reset_param(g, name, &v)) {
+            object_error((t_object*)x, "param: '%s' not found", name);
+            return;
+        }
+        t_atom av[2];
+        atom_setsym(av, gensym(name));
+        atom_setfloat(av + 1, v);
+        outlet_anything(x->info_outlet, gensym("param"), 2, av);
+        return;
+    }
+    if (!dsp_graph_set_param(g, name, atom_getfloat(argv + 1)))
         object_error((t_object*)x, "param: '%s' not found", name);
 }
 
@@ -347,6 +367,13 @@ static void dg_params(t_dsp_graph_tilde* x)
         atom_setfloat(av + 1, v);
         outlet_anything(x->info_outlet, gensym("param"), 2, av);
     }
+}
+
+/* resetparams -- defaults back, then report them so UI objects can follow */
+static void dg_resetparams(t_dsp_graph_tilde* x)
+{
+    dsp_graph_reset_params(dsp_slot_get(&x->slot));
+    dg_params(x);
 }
 
 /* ---------- function definition messages ---------- */
