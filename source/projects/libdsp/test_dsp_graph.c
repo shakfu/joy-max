@@ -2109,6 +2109,807 @@ TEST(load_text_empty) {
 
 /* ---- main ---- */
 
+/* ==== review follow-up: helpers ==== */
+
+static dsp_graph* try_compile(const char* expr, const dsp_func_table* ft, char* err)
+{
+    return dsp_compile(expr, SR, VS, ft, err, DSP_ERR_BUF);
+}
+
+/* process nblocks with optional single input buffer; output of last block in out */
+static void run_blocks(dsp_graph* g, double* in, double* out, int nblocks)
+{
+    double* ins[] = { in };
+    double* outs[] = { out };
+    for (int b = 0; b < nblocks; b++)
+        dsp_graph_process(g, in ? ins : NULL, in ? 1 : 0, outs, 1, VS);
+}
+
+/* peak |x| over nblocks after skipping `skip` blocks */
+static double peak_after(dsp_graph* g, int skip, int nblocks)
+{
+    double out[VS];
+    run_blocks(g, NULL, out, skip);
+    double pk = 0.0;
+    for (int b = 0; b < nblocks; b++) {
+        run_blocks(g, NULL, out, 1);
+        for (int i = 0; i < VS; i++)
+            if (fabs(out[i]) > pk) pk = fabs(out[i]);
+    }
+    return pk;
+}
+
+/* ratio var(x[n]-x[n-1]) / var(x): 2 for white noise, smaller for redder noise */
+static double diff_ratio(const char* expr)
+{
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = dsp_compile(expr, SR, VS, NULL, err, DSP_ERR_BUF);
+    if (!g) return -1.0;
+    double out[VS], prev = 0.0, sx = 0.0, sxx = 0.0, sdd = 0.0;
+    long cnt = 0;
+    for (int b = 0; b < 400; b++) {
+        run_blocks(g, NULL, out, 1);
+        for (int i = 0; i < VS; i++) {
+            if (b > 20) {
+                sx += out[i]; sxx += out[i] * out[i];
+                sdd += (out[i] - prev) * (out[i] - prev);
+                cnt++;
+            }
+            prev = out[i];
+        }
+    }
+    dsp_graph_free(g);
+    double mean = sx / cnt;
+    double var = sxx / cnt - mean * mean;
+    return (sdd / cnt) / var;
+}
+
+/* ==== B1: graph slot ==== */
+
+TEST(slot_basic) {
+    dsp_graph_slot slot;
+    dsp_slot_init(&slot);
+    double out[VS];
+    double* outs[] = { out };
+    ASSERT(dsp_slot_process(&slot, NULL, 0, outs, 1, VS) == 0);
+    char err[DSP_ERR_BUF];
+    dsp_slot_replace(&slot, try_compile("7", NULL, err));
+    ASSERT(dsp_slot_get(&slot) != NULL);
+    ASSERT(dsp_slot_process(&slot, NULL, 0, outs, 1, VS) == 1);
+    ASSERT_NEAR(out[0], 7.0, 1e-12);
+    dsp_slot_replace(&slot, NULL);
+    ASSERT(dsp_slot_get(&slot) == NULL);
+    PASS();
+}
+
+#ifndef _WIN32
+#include <pthread.h>
+#include <unistd.h>
+
+typedef struct {
+    dsp_graph_slot* slot;
+    atomic_int      stop;
+    atomic_int      released;
+    long            blocks;
+} slot_ctx;
+
+/* simulates an audio thread that holds the slot for 50 ms */
+static void* slow_audio(void* arg)
+{
+    slot_ctx* c = (slot_ctx*)arg;
+    atomic_fetch_add(&c->slot->epoch, 1u);   /* enter block */
+    usleep(50000);
+    atomic_store(&c->released, 1);
+    atomic_fetch_add(&c->slot->epoch, 1u);   /* leave block */
+    return NULL;
+}
+
+TEST(slot_replace_waits_for_audio) {
+    dsp_graph_slot slot;
+    dsp_slot_init(&slot);
+    char err[DSP_ERR_BUF];
+    dsp_slot_replace(&slot, try_compile("1", NULL, err));
+    slot_ctx c = { &slot, 0, 0, 0 };
+    pthread_t th;
+    pthread_create(&th, NULL, slow_audio, &c);
+    usleep(5000);   /* let the thread enter its block */
+    dsp_slot_replace(&slot, try_compile("2", NULL, err));
+    int released = atomic_load(&c.released);
+    pthread_join(th, NULL);
+    dsp_slot_replace(&slot, NULL);
+    ASSERT(released == 1);
+    PASS();
+}
+
+static void* audio_loop(void* arg)
+{
+    slot_ctx* c = (slot_ctx*)arg;
+    double out[VS];
+    double* outs[] = { out };
+    while (!atomic_load(&c->stop)) {
+        dsp_slot_process(c->slot, NULL, 0, outs, 1, VS);
+        c->blocks++;
+    }
+    return NULL;
+}
+
+TEST(slot_stress_swap) {
+    dsp_graph_slot slot;
+    dsp_slot_init(&slot);
+    slot_ctx c = { &slot, 0, 0, 0 };
+    pthread_t th;
+    pthread_create(&th, NULL, audio_loop, &c);
+    char err[DSP_ERR_BUF];
+    int ok = 1;
+    for (int i = 0; i < 2000; i++) {
+        dsp_graph* g = try_compile("440 sinosc 1 ms delay 2000 0.7 svflp 0.3 *", NULL, err);
+        if (!g) { ok = 0; break; }
+        dsp_slot_replace(&slot, g);
+    }
+    atomic_store(&c.stop, 1);
+    pthread_join(th, NULL);
+    dsp_slot_replace(&slot, NULL);
+    ASSERT(ok);
+    ASSERT(c.blocks > 0);
+    PASS();
+}
+#endif
+
+/* ==== B2 / B3: compiler fixes ==== */
+
+TEST(fbwrite_duplicate_bus_fails) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("1 fbwrite1 2 fbwrite1 0", NULL, err);
+    ASSERT(g == NULL);
+    ASSERT(strstr(err, "fbwrite1") != NULL);
+    PASS();
+}
+
+TEST(let_shadows_builtin) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("5 let sin sin", NULL, err);
+    ASSERT(g != NULL);
+    double out[VS];
+    run_blocks(g, NULL, out, 1);
+    ASSERT_NEAR(out[0], 5.0, 1e-12);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(let_reserved_name_fails) {
+    char err[DSP_ERR_BUF];
+    ASSERT(try_compile("5 let dup dup", NULL, err) == NULL);
+    ASSERT(strstr(err, "reserved") != NULL);
+    ASSERT(try_compile("5 let | in1 | 0", NULL, err) == NULL);
+    ASSERT(strstr(err, "reserved") != NULL);
+    PASS();
+}
+
+TEST(def_shadows_builtin) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    ASSERT(dsp_func_define(&ft, "saw", "sawbl", NULL, 0));
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("440 saw", &ft, err);
+    ASSERT(g != NULL);
+    int found = 0;
+    for (int i = 0; i < g->node_count; i++)
+        if (g->nodes[i].type == DSP_SAWBL) found = 1;
+    ASSERT(found);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(def_reserved_name_fails) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    char err[DSP_ERR_BUF];
+    ASSERT(dsp_func_define(&ft, "dup", "1", err, DSP_ERR_BUF) == 0);
+    ASSERT(strstr(err, "reserved") != NULL);
+    PASS();
+}
+
+TEST(def_let_scoped) {
+    /* the def's internal 'x' must not replace the caller's 'x' */
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    dsp_func_define(&ft, "twice", "let x x x +", NULL, 0);
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("100 let x 3 twice pop x", &ft, err);
+    ASSERT(g != NULL);
+    double out[VS];
+    run_blocks(g, NULL, out, 1);
+    ASSERT_NEAR(out[0], 100.0, 1e-12);
+    dsp_graph_free(g);
+    PASS();
+}
+
+/* ==== A2: params ==== */
+
+TEST(param_default_and_binding) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("0.25 param amp amp +", NULL, err);
+    ASSERT(g != NULL);
+    ASSERT(g->param_count == 1);
+    double out[VS];
+    run_blocks(g, NULL, out, 1);
+    ASSERT_NEAR(out[0], 0.5, 1e-12);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(param_set_smooths_to_target) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("0 param amp", NULL, err);
+    ASSERT(g != NULL);
+    ASSERT(dsp_graph_set_param(g, "amp", 1.0) == 1);
+    ASSERT(dsp_graph_set_param(g, "nope", 1.0) == 0);
+    double out[VS];
+    run_blocks(g, NULL, out, 1);
+    /* smoothed: rises monotonically, does not jump */
+    ASSERT(out[0] > 0.0 && out[0] < 0.01);
+    for (int i = 1; i < VS; i++)
+        ASSERT(out[i] > out[i - 1]);
+    /* 10 ms time constant: well settled after 200 ms */
+    run_blocks(g, NULL, out, (int)(0.2 * SR / VS));
+    ASSERT_NEAR(out[VS - 1], 1.0, 1e-6);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(param_reuse_and_conflict) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("3 param k 3 param k +", NULL, err);
+    ASSERT(g != NULL);
+    ASSERT(g->param_count == 1);
+    dsp_graph_free(g);
+    ASSERT(try_compile("3 param k 4 param k +", NULL, err) == NULL);
+    ASSERT(strstr(err, "different default") != NULL);
+    ASSERT(try_compile("in1 param k", NULL, err) == NULL);
+    ASSERT(strstr(err, "must be a number") != NULL);
+    ASSERT(try_compile("3 param sr", NULL, err) == NULL);
+    PASS();
+}
+
+TEST(param_inherit) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* a = try_compile("440 param f 1 param g +", NULL, err);
+    ASSERT(a != NULL);
+    dsp_graph_set_param(a, "f", 220.0);
+    dsp_graph_set_param(a, "g", 9.0);
+    /* f keeps its default text -> inherits 220; g's default changed -> 2 */
+    dsp_graph* b = try_compile("440 param f 2 param g +", NULL, err);
+    ASSERT(b != NULL);
+    dsp_graph_inherit_params(b, a);
+    double out[VS];
+    run_blocks(b, NULL, out, 1);
+    ASSERT_NEAR(out[0], 222.0, 1e-9);
+    dsp_graph_free(a);
+    dsp_graph_free(b);
+    PASS();
+}
+
+/* ==== A4: units ==== */
+
+TEST(units_sr_ms) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("sr 10 ms", NULL, err);
+    ASSERT(g != NULL);
+    double o1[VS], o2[VS];
+    double* outs[] = { o1, o2 };
+    dsp_graph_process(g, NULL, 0, outs, 2, VS);
+    ASSERT_NEAR(o1[0], SR, 1e-9);
+    ASSERT_NEAR(o2[0], 441.0, 1e-9);
+    ASSERT(g->root[1]->type == DSP_CONST);   /* folded */
+    dsp_graph_free(g);
+    PASS();
+}
+
+/* ==== stack words and math ==== */
+
+TEST(stack_nip_tuck_dup2) {
+    char err[DSP_ERR_BUF];
+    double o[4][VS];
+    double* outs[] = { o[0], o[1], o[2], o[3] };
+    dsp_graph* g = try_compile("1 2 nip", NULL, err);
+    ASSERT(g && g->num_roots == 1);
+    dsp_graph_process(g, NULL, 0, outs, 1, VS);
+    ASSERT_NEAR(o[0][0], 2.0, 0);
+    dsp_graph_free(g);
+    g = try_compile("1 2 tuck", NULL, err);
+    ASSERT(g && g->num_roots == 3);
+    dsp_graph_process(g, NULL, 0, outs, 3, VS);
+    ASSERT_NEAR(o[0][0], 2.0, 0); ASSERT_NEAR(o[1][0], 1.0, 0); ASSERT_NEAR(o[2][0], 2.0, 0);
+    dsp_graph_free(g);
+    g = try_compile("1 2 dup2", NULL, err);
+    ASSERT(g && g->num_roots == 4);
+    dsp_graph_process(g, NULL, 0, outs, 4, VS);
+    ASSERT_NEAR(o[0][0], 1.0, 0); ASSERT_NEAR(o[1][0], 2.0, 0);
+    ASSERT_NEAR(o[2][0], 1.0, 0); ASSERT_NEAR(o[3][0], 2.0, 0);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(math_tan_atan_atan2_hypot) {
+    char err[DSP_ERR_BUF];
+    double o[4][VS];
+    double* outs[] = { o[0], o[1], o[2], o[3] };
+    /* in1 keeps the nodes unfolded */
+    dsp_graph* g = try_compile("in1 0.5 + tan in1 1 + atan in1 1 + in1 1 - atan2 in1 3 + in1 4 + hypot", NULL, err);
+    ASSERT(g && g->num_roots == 4);
+    double zero[VS] = {0};
+    double* ins[] = { zero };
+    dsp_graph_process(g, ins, 1, outs, 4, VS);
+    ASSERT_NEAR(o[0][0], tan(0.5), 1e-12);
+    ASSERT_NEAR(o[1][0], M_PI / 4, 1e-12);
+    ASSERT_NEAR(o[2][0], atan2(1, -1), 1e-12);
+    ASSERT_NEAR(o[3][0], 5.0, 1e-12);
+    dsp_graph_free(g);
+    g = try_compile("3 4 hypot", NULL, err);
+    ASSERT(g && g->root[0]->type == DSP_CONST);
+    dsp_graph_free(g);
+    PASS();
+}
+
+/* ==== A1: comb / allpass ==== */
+
+TEST(comb_impulse_response) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("1 impulse 10 0.5 0 comb", NULL, err);
+    ASSERT(g != NULL);
+    double out[VS];
+    run_blocks(g, NULL, out, 1);
+    ASSERT_NEAR(out[0], 1.0, 1e-12);
+    ASSERT_NEAR(out[5], 0.0, 1e-12);
+    ASSERT_NEAR(out[10], 0.5, 1e-12);
+    ASSERT_NEAR(out[20], 0.25, 1e-12);
+    ASSERT_NEAR(out[30], 0.125, 1e-12);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(comb_feedback_clamped) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("1 impulse 10 5 0 comb", NULL, err);
+    ASSERT(g != NULL);
+    ASSERT(peak_after(g, 0, 200) <= 1.0 + 1e-9);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(allpass_impulse_response) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("1 impulse 10 0.5 allpass", NULL, err);
+    ASSERT(g != NULL);
+    double out[VS];
+    run_blocks(g, NULL, out, 1);
+    ASSERT_NEAR(out[0], -0.5, 1e-12);
+    ASSERT_NEAR(out[10], 0.75, 1e-12);
+    ASSERT_NEAR(out[20], 0.375, 1e-12);
+    /* allpass preserves energy: sum of squares -> 1 */
+    double e = 0.0;
+    for (int b = 0; b < 50; b++) {
+        for (int i = 0; i < VS; i++) e += out[i] * out[i];
+        run_blocks(g, NULL, out, 1);
+    }
+    ASSERT_NEAR(e, 1.0, 1e-6);
+    dsp_graph_free(g);
+    PASS();
+}
+
+/* ==== A1: adsr ==== */
+
+TEST(adsr_stages) {
+    char err[DSP_ERR_BUF];
+    /* attack 10 samples, decay 10 samples to 0.5, release 20 samples */
+    dsp_graph* g = try_compile("in1 10 sr / 10 sr / 0.5 20 sr / adsr", NULL, err);
+    ASSERT(g != NULL);
+    double gate[VS], out[VS];
+    for (int i = 0; i < VS; i++) gate[i] = (i < 40) ? 1.0 : 0.0;
+    run_blocks(g, gate, out, 1);
+    /* segment boundaries may land one sample late: 10 * (inv_sr / a) is
+     * inexact, so allow one decay step (0.05) after the attack */
+    ASSERT_NEAR(out[0], 0.0, 1e-12);
+    ASSERT_NEAR(out[5], 0.5, 1e-9);
+    ASSERT_NEAR(out[10], 1.0, 1e-9);
+    ASSERT_NEAR(out[15], 0.75, 0.05 + 1e-9);
+    ASSERT_NEAR(out[22], 0.5, 1e-9);
+    ASSERT_NEAR(out[39], 0.5, 1e-9);
+    ASSERT_NEAR(out[50], 0.25, 1e-9);   /* release from 0.5 over 20 samples */
+    ASSERT_NEAR(out[60], 0.0, 1e-9);
+    ASSERT_NEAR(out[63], 0.0, 1e-12);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(adsr_retrigger_from_current_level) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("in1 10 sr / 10 sr / 0.5 100 sr / adsr", NULL, err);
+    ASSERT(g != NULL);
+    double gate[VS], out[VS];
+    for (int i = 0; i < VS; i++) gate[i] = (i < 30 || i >= 40) ? 1.0 : 0.0;
+    run_blocks(g, gate, out, 1);
+    /* re-attack starts from the release level, no jump to 0 */
+    for (int i = 41; i < VS; i++)
+        ASSERT(out[i] >= out[40] - 1e-12);
+    ASSERT(out[40] > 0.4);
+    dsp_graph_free(g);
+    PASS();
+}
+
+/* ==== band-limited oscillators ==== */
+
+/* RMS error against the ideal band-limited waveform (harmonics below Nyquist) */
+static double bl_error(const char* expr, double f, int square)
+{
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = dsp_compile(expr, SR, VS, NULL, err, DSP_ERR_BUF);
+    if (!g) return -1.0;
+    double out[VS], e = 0.0;
+    long n = 0;
+    for (int b = 0; b < 32; b++) {
+        run_blocks(g, NULL, out, 1);
+        for (int i = 0; i < VS; i++, n++) {
+            double p = fmod(f * (double)n / SR, 1.0), ideal = 0.0;
+            for (int k = 1; k * f < SR / 2; k++) {
+                if (square && k % 2 == 0) continue;
+                double s = sin(2.0 * M_PI * k * p) / k;
+                ideal += square ? (4.0 / M_PI) * s : -(2.0 / M_PI) * s;
+            }
+            e += (out[i] - ideal) * (out[i] - ideal);
+        }
+    }
+    dsp_graph_free(g);
+    return sqrt(e / n);
+}
+
+TEST(sawbl_less_aliasing) {
+    double naive = bl_error("3000 saw", 3000, 0);
+    double bl = bl_error("3000 sawbl", 3000, 0);
+    ASSERT(naive > 0 && bl > 0);
+    ASSERT(bl < 0.5 * naive);
+    PASS();
+}
+
+TEST(pulsebl_less_aliasing) {
+    double naive = bl_error("3000 0.5 pulse", 3000, 1);
+    double bl = bl_error("3000 0.5 pulsebl", 3000, 1);
+    ASSERT(naive > 0 && bl > 0);
+    ASSERT(bl < 0.5 * naive);
+    PASS();
+}
+
+TEST(sawbl_matches_naive_low_freq) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* a = try_compile("100 saw", NULL, err);
+    dsp_graph* b = try_compile("100 sawbl", NULL, err);
+    ASSERT(a && b);
+    double oa[VS], ob[VS];
+    run_blocks(a, NULL, oa, 1);
+    run_blocks(b, NULL, ob, 1);
+    /* away from the wrap, the correction is zero */
+    for (int i = 5; i < VS; i++)
+        ASSERT_NEAR(oa[i], ob[i], 1e-12);
+    dsp_graph_free(a);
+    dsp_graph_free(b);
+    PASS();
+}
+
+/* ==== syncphasor / impulse / counter ==== */
+
+TEST(syncphasor_resets) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("100 in1 syncphasor", NULL, err);
+    ASSERT(g != NULL);
+    double trig[VS] = {0}, out[VS];
+    trig[32] = 1.0;
+    run_blocks(g, trig, out, 1);
+    ASSERT(out[31] > 0.0);
+    ASSERT_NEAR(out[32], 0.0, 1e-12);
+    ASSERT_NEAR(out[33], 100.0 / SR, 1e-12);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(impulse_period) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("sr 16 / impulse", NULL, err);
+    ASSERT(g != NULL);
+    double out[VS];
+    run_blocks(g, NULL, out, 1);
+    for (int i = 0; i < VS; i++)
+        ASSERT_NEAR(out[i], (i % 16 == 0) ? 1.0 : 0.0, 0);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(counter_wraps) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("sr 16 / impulse 3 counter", NULL, err);
+    ASSERT(g != NULL);
+    double out[VS];
+    run_blocks(g, NULL, out, 1);
+    ASSERT_NEAR(out[0], 0.0, 0);
+    ASSERT_NEAR(out[15], 0.0, 0);
+    ASSERT_NEAR(out[16], 1.0, 0);
+    ASSERT_NEAR(out[32], 2.0, 0);
+    ASSERT_NEAR(out[48], 0.0, 0);
+    dsp_graph_free(g);
+    PASS();
+}
+
+/* ==== follow / RBJ / ladder ==== */
+
+TEST(follow_attack_release) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("in1 0 0.001 follow", NULL, err);
+    ASSERT(g != NULL);
+    double in[VS], out[VS];
+    for (int i = 0; i < VS; i++) in[i] = (i < 10) ? -1.0 : 0.0;
+    run_blocks(g, in, out, 1);
+    ASSERT_NEAR(out[0], 1.0, 1e-12);          /* instant attack, rectified */
+    ASSERT_NEAR(out[10], exp(-1.0 / (0.001 * SR)), 1e-12);
+    ASSERT(out[63] < out[20]);
+    dsp_graph_free(g);
+    PASS();
+}
+
+static double eq_gain(const char* expr)
+{
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = dsp_compile(expr, SR, VS, NULL, err, DSP_ERR_BUF);
+    if (!g) return -1.0;
+    double pk = peak_after(g, 200, 50);
+    dsp_graph_free(g);
+    return pk;
+}
+
+TEST(rbj_eq_gains) {
+    double a = pow(10.0, 12.0 / 20.0);
+    ASSERT_NEAR(eq_gain("1000 sinosc 1000 1 12 peq"), a, 0.02 * a);
+    ASSERT_NEAR(eq_gain("5000 sinosc 1000 1 12 peq"), 1.0, 0.15);
+    ASSERT_NEAR(eq_gain("50 sinosc 1000 0.707 12 lowshelf"), a, 0.05 * a);
+    ASSERT_NEAR(eq_gain("15000 sinosc 1000 0.707 12 lowshelf"), 1.0, 0.05);
+    ASSERT_NEAR(eq_gain("15000 sinosc 1000 0.707 12 highshelf"), a, 0.05 * a);
+    ASSERT_NEAR(eq_gain("50 sinosc 1000 0.707 12 highshelf"), 1.0, 0.05);
+    PASS();
+}
+
+TEST(ladder_lowpass_bounded) {
+    /* drive at 0.1: the input tanh saturates full-scale signals */
+    double lo = eq_gain("50 sinosc 0.1 * 1000 0 ladder");
+    double hi = eq_gain("10000 sinosc 0.1 * 1000 0 ladder");
+    ASSERT(lo > 0.098 && lo <= 0.1);
+    ASSERT(hi < 0.001);
+    /* self-oscillating resonance stays bounded */
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("noise 0.1 * 1000 1.2 ladder", NULL, err);
+    ASSERT(g != NULL);
+    ASSERT(peak_after(g, 0, 200) <= 1.0);
+    dsp_graph_free(g);
+    PASS();
+}
+
+/* ==== noise colours ==== */
+
+TEST(noise_colours_ordered) {
+    double w = diff_ratio("noise");
+    double p = diff_ratio("pink");
+    double b = diff_ratio("brown");
+    ASSERT_NEAR(w, 2.0, 0.1);
+    ASSERT(p > 0 && p < 0.8 * w);
+    ASSERT(b > 0 && b < 0.2 * p);
+    PASS();
+}
+
+TEST(brown_bounded) {
+    char err[DSP_ERR_BUF];
+    dsp_graph* g = try_compile("brown", NULL, err);
+    ASSERT(g != NULL);
+    ASSERT(peak_after(g, 0, 2000) < 1.0);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(prelude_scale_smoothstep_pluck) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    ASSERT(dsp_func_define(&ft, "scale",
+        "let | oh ol ih il x | x il - ih il - / oh ol - * ol +", NULL, 0));
+    ASSERT(dsp_func_define(&ft, "smoothstep",
+        "let | e1 e0 x | x e0 - e1 e0 - / 0 1 clip let t t t * 3 2 t * - *", NULL, 0));
+    ASSERT(dsp_func_define(&ft, "pluck",
+        "let | f t | t 0.002 decay noise * sr f / 0.995 0.3 comb", NULL, 0));
+    char err[DSP_ERR_BUF];
+    double o[4][VS];
+    double* outs[] = { o[0], o[1], o[2], o[3] };
+    dsp_graph* g = try_compile("0.5 0 1 100 200 scale "
+                               "-1 0 1 smoothstep 0.5 0 1 smoothstep 2 0 1 smoothstep", &ft, err);
+    ASSERT(g && g->num_roots == 4);
+    dsp_graph_process(g, NULL, 0, outs, 4, VS);
+    ASSERT_NEAR(o[0][0], 150.0, 1e-12);
+    ASSERT_NEAR(o[1][0], 0.0, 1e-12);
+    ASSERT_NEAR(o[2][0], 0.5, 1e-12);
+    ASSERT_NEAR(o[3][0], 1.0, 1e-12);
+    dsp_graph_free(g);
+    g = try_compile("1 impulse 220 pluck", &ft, err);
+    ASSERT(g != NULL);
+    double pk = peak_after(g, 0, 20);
+    ASSERT(pk > 0.01 && pk < 10.0);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(svf_zero_q_finite) {
+    char err[DSP_ERR_BUF];
+    const char* exprs[] = { "noise 1000 0 svflp", "noise 1000 0 svfhp",
+                            "noise 1000 -1 svfbp", "noise 1000 0 svfnotch" };
+    for (int e = 0; e < 4; e++) {
+        dsp_graph* g = try_compile(exprs[e], NULL, err);
+        ASSERT(g != NULL);
+        double out[VS];
+        for (int b = 0; b < 100; b++) {
+            run_blocks(g, NULL, out, 1);
+            for (int i = 0; i < VS; i++)
+                ASSERT(isfinite(out[i]));
+        }
+        dsp_graph_free(g);
+    }
+    PASS();
+}
+
+#ifdef DSP_EXAMPLES_DIR
+/* load examples/<name> into ft; returns definitions loaded, or -1 */
+static int load_example(dsp_func_table* ft, const char* name, char* err)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s", DSP_EXAMPLES_DIR, name);
+    FILE* f = fopen(path, "rb");
+    if (!f) { snprintf(err, DSP_ERR_BUF, "cannot open %s", path); return -1; }
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    rewind(f);
+    char* text = malloc(len + 1);
+    if (!text) { fclose(f); return -1; }
+    size_t got = fread(text, 1, len, f);
+    fclose(f);
+    text[got] = '\0';
+    int n = dsp_func_load_text(ft, text, err, DSP_ERR_BUF);
+    free(text);
+    return n;
+}
+
+/* the shipped .dsp files load together and every definition compiles */
+TEST(example_files_compile) {
+    static dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    char err[DSP_ERR_BUF];
+    int a = load_example(&ft, "prelude.dsp", err);
+    if (a <= 0) printf("\n    %s ", err);
+    ASSERT(a > 0);
+    int b = load_example(&ft, "drums.dsp", err);
+    if (b <= 0) printf("\n    %s ", err);
+    ASSERT(b > 0);
+    ASSERT(ft.count == a + b);   /* no name collisions between the files */
+
+    for (int i = 0; i < ft.count; i++) {
+        /* five inputs cover the largest arity in the files */
+        char expr[DSP_FUNC_NAME_LEN + 32];
+        snprintf(expr, sizeof expr, "in1 in2 in3 in4 in5 %s", ft.funcs[i].name);
+        dsp_graph* g = try_compile(expr, &ft, err);
+        if (!g) printf("\n    %s: %s ", ft.funcs[i].name, err);
+        ASSERT(g != NULL);
+        dsp_graph_free(g);
+    }
+    PASS();
+}
+
+/* sample indices of nonzero output over nsamp samples */
+static int onsets(dsp_graph* g, int* idx, int max, int nsamp)
+{
+    double out[VS];
+    int k = 0;
+    for (int b = 0; b * VS < nsamp; b++) {
+        run_blocks(g, NULL, out, 1);
+        for (int i = 0; i < VS; i++)
+            if (out[i] != 0.0 && k < max) idx[k++] = b * VS + i;
+    }
+    return k;
+}
+
+TEST(euclid_patterns) {
+    static dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    char err[DSP_ERR_BUF];
+    ASSERT(load_example(&ft, "drums.dsp", err) > 0);
+    int idx[32];
+    /* steps are 16 samples long; E(3,8) = x..x..x. */
+    dsp_graph* g = try_compile("sr 16 / impulse 8 3 0 euclid", &ft, err);
+    ASSERT(g != NULL);
+    ASSERT(onsets(g, idx, 32, 128) == 3);
+    ASSERT(idx[0] == 0 && idx[1] == 48 && idx[2] == 96);
+    dsp_graph_free(g);
+    /* E(5,8), Bresenham rotation: x.x.xx.x */
+    g = try_compile("sr 16 / impulse 8 5 0 euclid", &ft, err);
+    ASSERT(g != NULL);
+    ASSERT(onsets(g, idx, 32, 128) == 5);
+    ASSERT(idx[0] == 0 && idx[1] == 32 && idx[2] == 64 && idx[3] == 80 && idx[4] == 112);
+    dsp_graph_free(g);
+    /* rotate 6 gives Bjorklund's canonical E(5,8), the cinquillo: x.xx.xx. */
+    g = try_compile("sr 16 / impulse 8 5 6 euclid", &ft, err);
+    ASSERT(g != NULL);
+    ASSERT(onsets(g, idx, 32, 128) == 5);
+    ASSERT(idx[0] == 0 && idx[1] == 32 && idx[2] == 48 && idx[3] == 80 && idx[4] == 96);
+    dsp_graph_free(g);
+    /* rotate 1 shifts E(3,8) one step later: .x..x..x */
+    g = try_compile("sr 16 / impulse 8 3 1 euclid", &ft, err);
+    ASSERT(g != NULL);
+    ASSERT(onsets(g, idx, 32, 128) == 3);
+    ASSERT(idx[0] == 16 && idx[1] == 64 && idx[2] == 112);
+    dsp_graph_free(g);
+    /* the pattern repeats: second cycle matches the first */
+    g = try_compile("sr 16 / impulse 8 3 0 euclid", &ft, err);
+    ASSERT(g != NULL);
+    ASSERT(onsets(g, idx, 32, 256) == 6);
+    ASSERT(idx[3] == 128 && idx[4] == 176 && idx[5] == 224);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(drum_voices) {
+    static dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    char err[DSP_ERR_BUF];
+    ASSERT(load_example(&ft, "drums.dsp", err) > 0);
+    const char* voices[] = { "kick", "snare", "hat", "openhat", "clap", "120 tom", "cowbell", "rim" };
+    for (int v = 0; v < 8; v++) {
+        char expr[64];
+        snprintf(expr, sizeof expr, "0.25 impulse %s", voices[v]);   /* one hit per 4 s */
+        dsp_graph* g = try_compile(expr, &ft, err);
+        if (!g) printf("\n    %s: %s ", voices[v], err);
+        ASSERT(g != NULL);
+        double out[VS], pk = 0.0, late = 0.0;
+        for (int b = 0; b < (int)(1.5 * SR / VS); b++) {
+            run_blocks(g, NULL, out, 1);
+            for (int i = 0; i < VS; i++) {
+                ASSERT(isfinite(out[i]));
+                double a = fabs(out[i]);
+                if (b * VS < SR / 2) { if (a > pk) pk = a; }
+                else if (b * VS >= SR && a > late) late = a;
+            }
+        }
+        if (!(pk > 0.3 && pk < 1.0 && late < 0.1 * pk))
+            printf("\n    %s: peak %g, after 1 s %g ", voices[v], pk, late);
+        ASSERT(pk > 0.3 && pk < 1.0);       /* audible, no clipping */
+        ASSERT(late < 0.1 * pk);            /* decays */
+        dsp_graph_free(g);
+    }
+    PASS();
+}
+
+TEST(drum_beat_compiles) {
+    static dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    char err[DSP_ERR_BUF];
+    ASSERT(load_example(&ft, "prelude.dsp", err) > 0);
+    ASSERT(load_example(&ft, "drums.dsp", err) > 0);
+    dsp_graph* g = try_compile(
+        "120 4 clock let c "
+        "c 16 4 0 euclid kick "
+        "c 16 2 4 euclid snare + "
+        "c 16 11 0 euclid hat 0.5 * + "
+        "c 16 3 2 euclid clap 0.5 * + "
+        "0.5 *", &ft, err);
+    if (!g) printf("\n    %s ", err);
+    ASSERT(g != NULL);
+    ASSERT(g->num_roots == 1);
+    double pk = peak_after(g, 0, (int)(2.0 * SR / VS));   /* one bar at 120 BPM */
+    ASSERT(pk > 0.2 && pk < 1.5);
+    dsp_graph_free(g);
+    PASS();
+}
+#endif
+
 int main(void)
 {
     printf("dsp_graph tests:\n\n");
@@ -2261,6 +3062,50 @@ int main(void)
     run_test_load_text_prelude();
     run_test_load_text_crlf();
     run_test_load_text_empty();
+
+    /* review follow-up */
+    run_test_slot_basic();
+#ifndef _WIN32
+    run_test_slot_replace_waits_for_audio();
+    run_test_slot_stress_swap();
+#endif
+    run_test_fbwrite_duplicate_bus_fails();
+    run_test_let_shadows_builtin();
+    run_test_let_reserved_name_fails();
+    run_test_def_shadows_builtin();
+    run_test_def_reserved_name_fails();
+    run_test_def_let_scoped();
+    run_test_param_default_and_binding();
+    run_test_param_set_smooths_to_target();
+    run_test_param_reuse_and_conflict();
+    run_test_param_inherit();
+    run_test_units_sr_ms();
+    run_test_stack_nip_tuck_dup2();
+    run_test_math_tan_atan_atan2_hypot();
+    run_test_comb_impulse_response();
+    run_test_comb_feedback_clamped();
+    run_test_allpass_impulse_response();
+    run_test_adsr_stages();
+    run_test_adsr_retrigger_from_current_level();
+    run_test_sawbl_less_aliasing();
+    run_test_pulsebl_less_aliasing();
+    run_test_sawbl_matches_naive_low_freq();
+    run_test_syncphasor_resets();
+    run_test_impulse_period();
+    run_test_counter_wraps();
+    run_test_follow_attack_release();
+    run_test_rbj_eq_gains();
+    run_test_ladder_lowpass_bounded();
+    run_test_noise_colours_ordered();
+    run_test_brown_bounded();
+    run_test_prelude_scale_smoothstep_pluck();
+    run_test_svf_zero_q_finite();
+#ifdef DSP_EXAMPLES_DIR
+    run_test_example_files_compile();
+    run_test_euclid_patterns();
+    run_test_drum_voices();
+    run_test_drum_beat_compiles();
+#endif
 
     printf("\n%d tests: %d passed, %d failed\n",
            tests_run, tests_passed, tests_failed);

@@ -15,6 +15,8 @@
  *
  *  Messages:
  *    <expr>    -- compile and run RPN expression (anything/list handler)
+ *    param <name> <value> -- set a named param without recompiling
+ *    params    -- list params: "param <name> <value>" per param on info outlet
  *    stop      -- silence, free graph
  *    status    -- post info to Max console + info outlet
  */
@@ -42,7 +44,7 @@ typedef struct _dsp_graph_tilde {
     char        code[DG_CODE_BUF];
     int         active;
 
-    dsp_graph*  graph;
+    dsp_graph_slot slot;            /* live graph, shared with perform64 */
     dsp_func_table funcs;
 
     void*       info_outlet;
@@ -62,6 +64,8 @@ static void  dg_perform64(t_dsp_graph_tilde* x, t_object* dsp64,
                            long sampleframes, long flags, void* userparam);
 static void  dg_anything(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* argv);
 static void  dg_stop(t_dsp_graph_tilde* x);
+static void  dg_param(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* argv);
+static void  dg_params(t_dsp_graph_tilde* x);
 static void  dg_status(t_dsp_graph_tilde* x);
 static void  dg_def(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* argv);
 static void  dg_undef(t_dsp_graph_tilde* x, t_symbol* s);
@@ -87,6 +91,8 @@ void ext_main(void* r)
     class_addmethod(c, (method)dg_anything,  "anything", A_GIMME, 0);
     class_addmethod(c, (method)dg_anything,  "list",     A_GIMME, 0);
     class_addmethod(c, (method)dg_stop,      "stop",     0);
+    class_addmethod(c, (method)dg_param,     "param",    A_GIMME, 0);
+    class_addmethod(c, (method)dg_params,    "params",   0);
     class_addmethod(c, (method)dg_status,    "status",   0);
     class_addmethod(c, (method)dg_def,       "def",      A_GIMME, 0);
     class_addmethod(c, (method)dg_undef,     "undef",    A_SYM, 0);
@@ -135,7 +141,7 @@ static void* dg_new(t_symbol* s, long argc, t_atom* argv)
     x->active        = 0;
     x->sample_rate   = 44100.0;
     x->vector_size   = 64;
-    x->graph         = NULL;
+    dsp_slot_init(&x->slot);
     dsp_func_table_init(&x->funcs);
 
     /* optional 3rd arg: load a .dsp definitions file */
@@ -148,8 +154,14 @@ static void* dg_new(t_symbol* s, long argc, t_atom* argv)
 static void dg_free(t_dsp_graph_tilde* x)
 {
     dsp_free((t_pxobject*)x);
-    if (x->graph)
-        dsp_graph_free(x->graph);
+    dsp_slot_replace(&x->slot, NULL);
+}
+
+/* swap in a compiled graph, keeping runtime param values from the old one */
+static void dg_install(t_dsp_graph_tilde* x, dsp_graph* g)
+{
+    dsp_graph_inherit_params(g, dsp_slot_get(&x->slot));
+    dsp_slot_replace(&x->slot, g);
 }
 
 /* ---------- assist ---------- */
@@ -183,14 +195,13 @@ static void dg_dsp64(t_dsp_graph_tilde* x, t_object* dsp64, short* count,
     x->vector_size = maxvectorsize;
 
     /* recompile graph if active (sample rate or vector size may have changed) */
-    if (x->graph && x->code[0]) {
+    if (dsp_slot_get(&x->slot) && x->code[0]) {
         char dsp_err[DSP_ERR_BUF];
         dsp_graph* new_graph = dsp_compile(x->code, samplerate,
                                            maxvectorsize, &x->funcs,
                                            dsp_err, DSP_ERR_BUF);
         if (new_graph) {
-            dsp_graph_free(x->graph);
-            x->graph = new_graph;
+            dg_install(x, new_graph);
         } else {
             object_error((t_object*)x, "recompile failed: %s", dsp_err);
         }
@@ -212,10 +223,8 @@ static void dg_perform64(t_dsp_graph_tilde* x, t_object* dsp64,
     (void)flags;
     (void)userparam;
 
-    if (x->graph) {
-        dsp_graph_process(x->graph, ins, numins, outs, numouts, sampleframes);
+    if (dsp_slot_process(&x->slot, ins, numins, outs, numouts, sampleframes))
         return;
-    }
 
     /* silence when no graph */
     for (long ch = 0; ch < numouts; ch++)
@@ -274,12 +283,8 @@ static void dg_anything(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* ar
         return;
     }
 
-    /* swap in new graph */
-    dsp_graph* old = x->graph;
-    x->graph = new_graph;
+    dg_install(x, new_graph);
     x->active = 1;
-    if (old)
-        dsp_graph_free(old);
 
     if (x->verbose)
         object_post((t_object*)x, "compiled (%d nodes)",
@@ -288,10 +293,7 @@ static void dg_anything(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* ar
 
 static void dg_stop(t_dsp_graph_tilde* x)
 {
-    if (x->graph) {
-        dsp_graph_free(x->graph);
-        x->graph = NULL;
-    }
+    dsp_slot_replace(&x->slot, NULL);
     x->active = 0;
     x->code[0] = '\0';
     if (x->verbose)
@@ -303,7 +305,7 @@ static void dg_status(t_dsp_graph_tilde* x)
     object_post((t_object*)x,
         "status: sr=%.0f vs=%ld in=%ld out=%ld nodes=%d active=%s funcs=%d",
         x->sample_rate, x->vector_size, x->num_inputs, x->num_outputs,
-        x->graph ? x->graph->node_count : 0,
+        dsp_slot_get(&x->slot) ? dsp_slot_get(&x->slot)->node_count : 0,
         x->active ? "yes" : "no",
         x->funcs.count);
 
@@ -313,6 +315,38 @@ static void dg_status(t_dsp_graph_tilde* x)
     atom_setlong(atoms + 2, x->num_inputs);
     atom_setlong(atoms + 3, x->num_outputs);
     outlet_anything(x->info_outlet, gensym("status"), 4, atoms);
+}
+
+/* param <name> <value> -- set a named param on the live graph */
+static void dg_param(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* argv)
+{
+    (void)s;
+    if (argc != 2 || atom_gettype(argv) != A_SYM ||
+        (atom_gettype(argv + 1) != A_FLOAT && atom_gettype(argv + 1) != A_LONG)) {
+        object_error((t_object*)x, "param: expected <name> <value>");
+        return;
+    }
+    const char* name = atom_getsym(argv)->s_name;
+    if (!dsp_graph_set_param(dsp_slot_get(&x->slot), name, atom_getfloat(argv + 1)))
+        object_error((t_object*)x, "param: '%s' not found", name);
+}
+
+/* params -- post each param and send "param <name> <value>" out the info outlet */
+static void dg_params(t_dsp_graph_tilde* x)
+{
+    dsp_graph* g = dsp_slot_get(&x->slot);
+    if (!g || g->param_count == 0) {
+        object_post((t_object*)x, "no params");
+        return;
+    }
+    for (int i = 0; i < g->param_count; i++) {
+        double v = atomic_load_explicit(&g->params[i].target, memory_order_relaxed);
+        object_post((t_object*)x, "param %s %g", g->params[i].name, v);
+        t_atom av[2];
+        atom_setsym(av, gensym(g->params[i].name));
+        atom_setfloat(av + 1, v);
+        outlet_anything(x->info_outlet, gensym("param"), 2, av);
+    }
 }
 
 /* ---------- function definition messages ---------- */

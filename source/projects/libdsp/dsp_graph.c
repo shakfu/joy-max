@@ -512,44 +512,47 @@ static void pull_noise(dsp_node* node, long n)
     node->state.rng_state = rng;
 }
 
-/* pink noise -- Voss-McCartney algorithm with 3 octave rows */
+static inline double rng_bipolar(uint64_t* rng)
+{
+    return (double)(int64_t)xorshift64(rng) / (double)INT64_MAX;
+}
+
+/* pink noise -- Paul Kellet's refined filter on white noise (-3 dB/octave) */
 static void pull_pink(dsp_node* node, long n)
 {
     double* out = node->out;
-    double b0 = node->state.pink.b0;
-    double b1 = node->state.pink.b1;
-    double b2 = node->state.pink.b2;
+    double* b = node->state.pink.b;
     uint64_t rng = node->state.pink.rng;
-    long counter = node->state.pink.counter;
+    double b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3], b4 = b[4], b5 = b[5], b6 = b[6];
 
     for (long i = 0; i < n; i++) {
-        /* generate white noise sample */
-        uint64_t r = xorshift64(&rng);
-        double white = (double)(int64_t)r / (double)INT64_MAX;
-
-        /* update rows based on counter bits */
-        long c = counter++;
-        if ((c & 0x01) == 0) {
-            r = xorshift64(&rng);
-            b0 = (double)(int64_t)r / (double)INT64_MAX;
-        }
-        if ((c & 0x03) == 0) {
-            r = xorshift64(&rng);
-            b1 = (double)(int64_t)r / (double)INT64_MAX;
-        }
-        if ((c & 0x07) == 0) {
-            r = xorshift64(&rng);
-            b2 = (double)(int64_t)r / (double)INT64_MAX;
-        }
-
-        out[i] = (b0 + b1 + b2 + white) * 0.25;
+        double white = rng_bipolar(&rng);
+        b0 = 0.99886 * b0 + white * 0.0555179;
+        b1 = 0.99332 * b1 + white * 0.0750759;
+        b2 = 0.96900 * b2 + white * 0.1538520;
+        b3 = 0.86650 * b3 + white * 0.3104856;
+        b4 = 0.55000 * b4 + white * 0.5329522;
+        b5 = -0.7616 * b5 - white * 0.0168980;
+        out[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.11;
+        b6 = white * 0.115926;
     }
 
-    node->state.pink.b0 = b0;
-    node->state.pink.b1 = b1;
-    node->state.pink.b2 = b2;
+    b[0] = b0; b[1] = b1; b[2] = b2; b[3] = b3; b[4] = b4; b[5] = b5; b[6] = b6;
     node->state.pink.rng = rng;
-    node->state.pink.counter = counter;
+}
+
+/* brown noise -- leaky integrated white noise (-6 dB/octave) */
+static void pull_brown(dsp_node* node, long n)
+{
+    double* out = node->out;
+    double y = node->state.brown.y;
+    uint64_t rng = node->state.brown.rng;
+    for (long i = 0; i < n; i++) {
+        y = (y + 0.02 * rng_bipolar(&rng)) / 1.02;
+        out[i] = y * 3.5;
+    }
+    node->state.brown.y = y;
+    node->state.brown.rng = rng;
 }
 
 /* dust -- random impulses at a given density (Hz) */
@@ -756,6 +759,26 @@ static void pull_ar(dsp_node* node, long n)
 
 /* --- filters --- */
 
+/* cached coefficients: recompute only when the control input changes */
+static inline double onepole_coeff(dsp_node* node, double fc)
+{
+    if (fc != node->state.onepole.last_p) {
+        node->state.onepole.last_p = fc;
+        node->state.onepole.coeff = 1.0 - exp(-TWO_PI * fc * node->state.onepole.inv_sr);
+    }
+    return node->state.onepole.coeff;
+}
+
+static inline double lag_coeff(dsp_node* node, double t)
+{
+    if (t != node->state.onepole.last_p) {
+        node->state.onepole.last_p = t;
+        node->state.onepole.coeff = (t > 0.0001)
+            ? 1.0 - exp(-node->state.onepole.inv_sr / t) : 1.0;
+    }
+    return node->state.onepole.coeff;
+}
+
 static void pull_onepole(dsp_node* node, long n)
 {
     dsp_pull(node->in[0], n);
@@ -764,11 +787,9 @@ static void pull_onepole(dsp_node* node, long n)
     double* fc  = node->in[1]->out;
     double* out = node->out;
     double y1 = node->state.onepole.y1;
-    double inv_sr = node->state.onepole.inv_sr;
 
     for (long i = 0; i < n; i++) {
-        double coeff = 1.0 - exp(-TWO_PI * fc[i] * inv_sr);
-        y1 += coeff * (sig[i] - y1);
+        y1 += onepole_coeff(node, fc[i]) * (sig[i] - y1);
         out[i] = y1;
     }
     node->state.onepole.y1 = y1;
@@ -782,11 +803,9 @@ static void pull_hp1(dsp_node* node, long n)
     double* fc  = node->in[1]->out;
     double* out = node->out;
     double y1 = node->state.onepole.y1;
-    double inv_sr = node->state.onepole.inv_sr;
 
     for (long i = 0; i < n; i++) {
-        double coeff = 1.0 - exp(-TWO_PI * fc[i] * inv_sr);
-        y1 += coeff * (sig[i] - y1);
+        y1 += onepole_coeff(node, fc[i]) * (sig[i] - y1);
         out[i] = sig[i] - y1;
     }
     node->state.onepole.y1 = y1;
@@ -801,16 +820,9 @@ static void pull_lag(dsp_node* node, long n)
     double* time_s = node->in[1]->out;
     double* out = node->out;
     double y1 = node->state.onepole.y1;
-    double inv_sr = node->state.onepole.inv_sr;
 
     for (long i = 0; i < n; i++) {
-        double t = time_s[i];
-        double coeff;
-        if (t > 0.0001)
-            coeff = 1.0 - exp(-inv_sr / t);
-        else
-            coeff = 1.0;
-        y1 += coeff * (sig[i] - y1);
+        y1 += lag_coeff(node, time_s[i]) * (sig[i] - y1);
         out[i] = y1;
     }
     node->state.onepole.y1 = y1;
@@ -852,116 +864,62 @@ static void pull_slew(dsp_node* node, long n)
 }
 
 /* SVF (Zavalishin/Simper topology) -- shared tick, different output taps */
-static inline void svf_tick(double input, double cutoff_hz, double q,
-                            double inv_sr,
-                            double* ic1eq, double* ic2eq,
+static inline void svf_tick(dsp_node* node, double input, double cutoff_hz, double q,
                             double* lp, double* bp, double* hp)
 {
-    double g = tan(M_PI * cutoff_hz * inv_sr);
-    double k = 1.0 / q;
-    double a1 = 1.0 / (1.0 + g * (g + k));
-    double a2 = g * a1;
-    double a3 = g * a2;
+    if (cutoff_hz != node->state.svf.last_fc || q != node->state.svf.last_q) {
+        node->state.svf.last_fc = cutoff_hz;
+        node->state.svf.last_q = q;
+        double g = tan(M_PI * cutoff_hz * node->state.svf.inv_sr);
+        double k = 1.0 / (q < 0.01 ? 0.01 : q);   /* q <= 0 would make k inf/negative */
+        double a1 = 1.0 / (1.0 + g * (g + k));
+        node->state.svf.k = k;
+        node->state.svf.a1 = a1;
+        node->state.svf.a2 = g * a1;
+        node->state.svf.a3 = g * g * a1;
+    }
+    double k  = node->state.svf.k;
+    double a1 = node->state.svf.a1;
+    double a2 = node->state.svf.a2;
+    double a3 = node->state.svf.a3;
+    double ic1eq = node->state.svf.ic1eq;
+    double ic2eq = node->state.svf.ic2eq;
 
-    double v3 = input - *ic2eq;
-    double v1 = a1 * *ic1eq + a2 * v3;
-    double v2 = *ic2eq + a2 * *ic1eq + a3 * v3;
+    double v3 = input - ic2eq;
+    double v1 = a1 * ic1eq + a2 * v3;
+    double v2 = ic2eq + a2 * ic1eq + a3 * v3;
 
-    *ic1eq = 2.0 * v1 - *ic1eq;
-    *ic2eq = 2.0 * v2 - *ic2eq;
+    node->state.svf.ic1eq = 2.0 * v1 - ic1eq;
+    node->state.svf.ic2eq = 2.0 * v2 - ic2eq;
 
     *lp = v2;
     *bp = v1;
     *hp = input - k * v1 - v2;
 }
 
-static void pull_svflp(dsp_node* node, long n)
-{
-    dsp_pull(node->in[0], n);
-    dsp_pull(node->in[1], n);
-    dsp_pull(node->in[2], n);
-    double* sig = node->in[0]->out;
-    double* fc  = node->in[1]->out;
-    double* qp  = node->in[2]->out;
-    double* out = node->out;
-    double ic1 = node->state.svf.ic1eq;
-    double ic2 = node->state.svf.ic2eq;
-    double inv_sr = node->state.svf.inv_sr;
-
-    for (long i = 0; i < n; i++) {
-        double lp, bp, hp;
-        svf_tick(sig[i], fc[i], qp[i], inv_sr, &ic1, &ic2, &lp, &bp, &hp);
-        out[i] = lp;
-    }
-    node->state.svf.ic1eq = ic1;
-    node->state.svf.ic2eq = ic2;
+#define DEF_SVF_PULL(name, tap) \
+static void pull_##name(dsp_node* node, long n) \
+{ \
+    dsp_pull(node->in[0], n); \
+    dsp_pull(node->in[1], n); \
+    dsp_pull(node->in[2], n); \
+    double* sig = node->in[0]->out; \
+    double* fc  = node->in[1]->out; \
+    double* qp  = node->in[2]->out; \
+    double* out = node->out; \
+    for (long i = 0; i < n; i++) { \
+        double lp, bp, hp; \
+        svf_tick(node, sig[i], fc[i], qp[i], &lp, &bp, &hp); \
+        out[i] = (tap); \
+    } \
 }
 
-static void pull_svfhp(dsp_node* node, long n)
-{
-    dsp_pull(node->in[0], n);
-    dsp_pull(node->in[1], n);
-    dsp_pull(node->in[2], n);
-    double* sig = node->in[0]->out;
-    double* fc  = node->in[1]->out;
-    double* qp  = node->in[2]->out;
-    double* out = node->out;
-    double ic1 = node->state.svf.ic1eq;
-    double ic2 = node->state.svf.ic2eq;
-    double inv_sr = node->state.svf.inv_sr;
+DEF_SVF_PULL(svflp,    lp)
+DEF_SVF_PULL(svfhp,    hp)
+DEF_SVF_PULL(svfbp,    bp)
+DEF_SVF_PULL(svfnotch, lp + hp)
 
-    for (long i = 0; i < n; i++) {
-        double lp, bp, hp;
-        svf_tick(sig[i], fc[i], qp[i], inv_sr, &ic1, &ic2, &lp, &bp, &hp);
-        out[i] = hp;
-    }
-    node->state.svf.ic1eq = ic1;
-    node->state.svf.ic2eq = ic2;
-}
-
-static void pull_svfbp(dsp_node* node, long n)
-{
-    dsp_pull(node->in[0], n);
-    dsp_pull(node->in[1], n);
-    dsp_pull(node->in[2], n);
-    double* sig = node->in[0]->out;
-    double* fc  = node->in[1]->out;
-    double* qp  = node->in[2]->out;
-    double* out = node->out;
-    double ic1 = node->state.svf.ic1eq;
-    double ic2 = node->state.svf.ic2eq;
-    double inv_sr = node->state.svf.inv_sr;
-
-    for (long i = 0; i < n; i++) {
-        double lp, bp, hp;
-        svf_tick(sig[i], fc[i], qp[i], inv_sr, &ic1, &ic2, &lp, &bp, &hp);
-        out[i] = bp;
-    }
-    node->state.svf.ic1eq = ic1;
-    node->state.svf.ic2eq = ic2;
-}
-
-static void pull_svfnotch(dsp_node* node, long n)
-{
-    dsp_pull(node->in[0], n);
-    dsp_pull(node->in[1], n);
-    dsp_pull(node->in[2], n);
-    double* sig = node->in[0]->out;
-    double* fc  = node->in[1]->out;
-    double* qp  = node->in[2]->out;
-    double* out = node->out;
-    double ic1 = node->state.svf.ic1eq;
-    double ic2 = node->state.svf.ic2eq;
-    double inv_sr = node->state.svf.inv_sr;
-
-    for (long i = 0; i < n; i++) {
-        double lp, bp, hp;
-        svf_tick(sig[i], fc[i], qp[i], inv_sr, &ic1, &ic2, &lp, &bp, &hp);
-        out[i] = lp + hp;
-    }
-    node->state.svf.ic1eq = ic1;
-    node->state.svf.ic2eq = ic2;
-}
+#undef DEF_SVF_PULL
 
 /* biquad -- direct form II transposed */
 static void pull_biquad(dsp_node* node, long n)
@@ -1154,6 +1112,543 @@ static void pull_fbwrite(dsp_node* node, long n)
         out[i] = sig[i];
 }
 
+/* --- extra unary/binary math --- */
+
+static void pull_tan_fn(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    double* a = node->in[0]->out;
+    double* out = node->out;
+    for (long i = 0; i < n; i++)
+        out[i] = tan(a[i]);
+}
+
+static void pull_atan_fn(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    double* a = node->in[0]->out;
+    double* out = node->out;
+    for (long i = 0; i < n; i++)
+        out[i] = atan(a[i]);
+}
+
+static void pull_atan2_fn(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    dsp_pull(node->in[1], n);
+    double* y = node->in[0]->out;
+    double* x = node->in[1]->out;
+    double* out = node->out;
+    for (long i = 0; i < n; i++)
+        out[i] = atan2(y[i], x[i]);
+}
+
+static void pull_hypot_fn(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    dsp_pull(node->in[1], n);
+    double* a = node->in[0]->out;
+    double* b = node->in[1]->out;
+    double* out = node->out;
+    for (long i = 0; i < n; i++)
+        out[i] = hypot(a[i], b[i]);
+}
+
+/* ms -> samples; factor (sr/1000) stored in state.constant */
+static void pull_ms(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    double* a = node->in[0]->out;
+    double* out = node->out;
+    double k = node->state.constant;
+    for (long i = 0; i < n; i++)
+        out[i] = a[i] * k;
+}
+
+/* --- named runtime parameter (smoothed) --- */
+
+static void pull_param(dsp_node* node, long n)
+{
+    dsp_param* p = node->state.param.p;
+    double target = atomic_load_explicit(&p->target, memory_order_relaxed);
+    double cur = p->current;
+    double* out = node->out;
+
+    if (cur == target) {
+        for (long i = 0; i < n; i++)
+            out[i] = cur;
+        return;
+    }
+    double coeff = p->coeff;
+    double eps = 1e-9 * (1.0 + fabs(target));
+    for (long i = 0; i < n; i++) {
+        cur += coeff * (target - cur);
+        if (fabs(target - cur) <= eps)
+            cur = target;
+        out[i] = cur;
+    }
+    p->current = cur;
+}
+
+/* --- band-limited oscillators (PolyBLEP) --- */
+
+/* PolyBLEP residual for a unit step at t=0, phase t in [0,1), increment dt */
+static inline double polyblep(double t, double dt)
+{
+    if (dt <= 0.0) return 0.0;
+    if (t < dt) {
+        t /= dt;
+        return t + t - t * t - 1.0;
+    }
+    if (t > 1.0 - dt) {
+        t = (t - 1.0) / dt;
+        return t * t + t + t + 1.0;
+    }
+    return 0.0;
+}
+
+static inline double wrap01(double x)
+{
+    return x - floor(x);
+}
+
+static inline double osc_advance(double phase, double inc)
+{
+    phase += inc;
+    phase -= (double)(long)phase;
+    if (phase < 0.0) phase += 1.0;
+    return phase;
+}
+
+static void pull_sawbl(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    double* freq = node->in[0]->out;
+    double* out = node->out;
+    double phase = node->state.osc.phase;
+    double inv_sr = node->state.osc.inv_sr;
+
+    for (long i = 0; i < n; i++) {
+        double inc = freq[i] * inv_sr;
+        double dt = fabs(inc);
+        double v = 2.0 * phase - 1.0;
+        /* the falling edge sits at phase 0; mirror the phase for negative freq */
+        if (inc >= 0.0)
+            v -= polyblep(phase, dt);
+        else
+            v += polyblep(1.0 - phase, dt);
+        out[i] = v;
+        phase = osc_advance(phase, inc);
+    }
+    node->state.osc.phase = phase;
+}
+
+static void pull_pulsebl(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    dsp_pull(node->in[1], n);
+    double* freq = node->in[0]->out;
+    double* duty = node->in[1]->out;
+    double* out = node->out;
+    double phase = node->state.osc.phase;
+    double inv_sr = node->state.osc.inv_sr;
+
+    for (long i = 0; i < n; i++) {
+        double inc = freq[i] * inv_sr;
+        double dt = fabs(inc);
+        double w = duty[i];
+        if (w < 0.0) w = 0.0;
+        if (w > 1.0) w = 1.0;
+        double v = (phase < w) ? 1.0 : -1.0;
+        if (inc >= 0.0) {
+            /* rising edge at 0, falling edge at w */
+            v += polyblep(phase, dt);
+            v -= polyblep(wrap01(phase - w), dt);
+        } else {
+            /* mirrored: falling edge at 0, rising edge at 1-w */
+            double m = 1.0 - phase;
+            v -= polyblep(wrap01(m), dt);
+            v += polyblep(wrap01(m - (1.0 - w)), dt);
+        }
+        out[i] = v;
+        phase = osc_advance(phase, inc);
+    }
+    node->state.osc.phase = phase;
+}
+
+/* syncphasor -- phasor with hard reset on rising edge. Inputs: freq, trig */
+static void pull_syncphasor(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    dsp_pull(node->in[1], n);
+    double* freq = node->in[0]->out;
+    double* trig = node->in[1]->out;
+    double* out = node->out;
+    double phase = node->state.sync.phase;
+    double prev = node->state.sync.prev_trig;
+    double inv_sr = node->state.sync.inv_sr;
+
+    for (long i = 0; i < n; i++) {
+        if (trig[i] > 0.0 && prev <= 0.0)
+            phase = 0.0;
+        prev = trig[i];
+        out[i] = phase;
+        phase = osc_advance(phase, freq[i] * inv_sr);
+    }
+    node->state.sync.phase = phase;
+    node->state.sync.prev_trig = prev;
+}
+
+/* impulse -- 1.0 on the first sample of each period, else 0. Input: freq */
+static void pull_impulse(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    double* freq = node->in[0]->out;
+    double* out = node->out;
+    double phase = node->state.impulse.phase;
+    double inv_sr = node->state.impulse.inv_sr;
+    int pending = node->state.impulse.pending;
+
+    for (long i = 0; i < n; i++) {
+        out[i] = pending ? 1.0 : 0.0;
+        pending = 0;
+        phase += freq[i] * inv_sr;
+        if (phase >= 1.0 || phase < 0.0) {
+            phase = wrap01(phase);
+            pending = 1;
+        }
+    }
+    node->state.impulse.phase = phase;
+    node->state.impulse.pending = pending;
+}
+
+/* --- envelopes --- */
+
+/* adsr -- gated envelope. Inputs: gate, attack_s, decay_s, sustain, release_s.
+ * Segment times are the time to complete that segment. */
+static void pull_adsr(dsp_node* node, long n)
+{
+    for (int k = 0; k < 5; k++)
+        dsp_pull(node->in[k], n);
+    double* gate  = node->in[0]->out;
+    double* atk_s = node->in[1]->out;
+    double* dec_s = node->in[2]->out;
+    double* sus   = node->in[3]->out;
+    double* rel_s = node->in[4]->out;
+    double* out   = node->out;
+    double env      = node->state.adsr.env;
+    double rel_step = node->state.adsr.rel_step;
+    double inv_sr   = node->state.adsr.inv_sr;
+    int stage       = node->state.adsr.stage;
+    int gate_on     = node->state.adsr.gate_on;
+
+    for (long i = 0; i < n; i++) {
+        int on = gate[i] > 0.0;
+        if (on && !gate_on) {
+            stage = 1;                      /* attack from current level */
+        } else if (!on && gate_on && stage != 0) {
+            double r = rel_s[i];
+            if (r > 0.0001) {
+                stage = 4;
+                rel_step = env * inv_sr / r;
+            } else {
+                env = 0.0;
+                stage = 0;
+            }
+        }
+        gate_on = on;
+
+        out[i] = env;
+
+        double s = sus[i];
+        if (s < 0.0) s = 0.0;
+        if (s > 1.0) s = 1.0;
+
+        switch (stage) {
+        case 1: {
+            double a = atk_s[i];
+            env = (a > 0.0001) ? env + inv_sr / a : 1.0;
+            if (env >= 1.0) { env = 1.0; stage = 2; }
+            break;
+        }
+        case 2: {
+            double d = dec_s[i];
+            env = (d > 0.0001) ? env - (1.0 - s) * inv_sr / d : s;
+            if (env <= s) { env = s; stage = 3; }
+            break;
+        }
+        case 3:
+            env = s;
+            break;
+        case 4:
+            env -= rel_step;
+            if (env <= 0.0) { env = 0.0; stage = 0; }
+            break;
+        default:
+            break;
+        }
+    }
+    node->state.adsr.env = env;
+    node->state.adsr.rel_step = rel_step;
+    node->state.adsr.stage = stage;
+    node->state.adsr.gate_on = gate_on;
+}
+
+/* follow -- peak envelope follower. Inputs: signal, attack_s, release_s */
+static void pull_follow(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    dsp_pull(node->in[1], n);
+    dsp_pull(node->in[2], n);
+    double* sig = node->in[0]->out;
+    double* atk = node->in[1]->out;
+    double* rel = node->in[2]->out;
+    double* out = node->out;
+    double env = node->state.follow.env;
+    double inv_sr = node->state.follow.inv_sr;
+
+    for (long i = 0; i < n; i++) {
+        if (atk[i] != node->state.follow.last_atk) {
+            node->state.follow.last_atk = atk[i];
+            node->state.follow.ca = (atk[i] > 0.0001) ? exp(-inv_sr / atk[i]) : 0.0;
+        }
+        if (rel[i] != node->state.follow.last_rel) {
+            node->state.follow.last_rel = rel[i];
+            node->state.follow.cr = (rel[i] > 0.0001) ? exp(-inv_sr / rel[i]) : 0.0;
+        }
+        double x = fabs(sig[i]);
+        double c = (x > env) ? node->state.follow.ca : node->state.follow.cr;
+        env = x + c * (env - x);
+        out[i] = env;
+    }
+    node->state.follow.env = env;
+}
+
+/* --- RBJ cookbook EQ: peaking, low shelf, high shelf --- */
+
+static void eq_update(dsp_node* node, double fc, double q, double gain_db)
+{
+    if (fc == node->state.eq.last_fc && q == node->state.eq.last_q &&
+        gain_db == node->state.eq.last_gain)
+        return;
+    node->state.eq.last_fc = fc;
+    node->state.eq.last_q = q;
+    node->state.eq.last_gain = gain_db;
+
+    double sr = 1.0 / node->state.eq.inv_sr;
+    if (fc < 1.0) fc = 1.0;
+    if (fc > 0.49 * sr) fc = 0.49 * sr;
+    if (q < 0.01) q = 0.01;
+
+    double A = pow(10.0, gain_db / 40.0);
+    double w0 = TWO_PI * fc / sr;
+    double cw = cos(w0);
+    double alpha = sin(w0) / (2.0 * q);
+    double b0, b1, b2, a0, a1, a2;
+
+    if (node->type == DSP_PEQ) {
+        b0 = 1.0 + alpha * A;
+        b1 = -2.0 * cw;
+        b2 = 1.0 - alpha * A;
+        a0 = 1.0 + alpha / A;
+        a1 = -2.0 * cw;
+        a2 = 1.0 - alpha / A;
+    } else {
+        double sa = 2.0 * sqrt(A) * alpha;
+        if (node->type == DSP_LOWSHELF) {
+            b0 = A * ((A + 1.0) - (A - 1.0) * cw + sa);
+            b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cw);
+            b2 = A * ((A + 1.0) - (A - 1.0) * cw - sa);
+            a0 = (A + 1.0) + (A - 1.0) * cw + sa;
+            a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cw);
+            a2 = (A + 1.0) + (A - 1.0) * cw - sa;
+        } else {
+            b0 = A * ((A + 1.0) + (A - 1.0) * cw + sa);
+            b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cw);
+            b2 = A * ((A + 1.0) + (A - 1.0) * cw - sa);
+            a0 = (A + 1.0) - (A - 1.0) * cw + sa;
+            a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cw);
+            a2 = (A + 1.0) - (A - 1.0) * cw - sa;
+        }
+    }
+    node->state.eq.b0 = b0 / a0;
+    node->state.eq.b1 = b1 / a0;
+    node->state.eq.b2 = b2 / a0;
+    node->state.eq.a1 = a1 / a0;
+    node->state.eq.a2 = a2 / a0;
+}
+
+/* Inputs: signal, freq, Q, gain_db */
+static void pull_rbj(dsp_node* node, long n)
+{
+    for (int k = 0; k < 4; k++)
+        dsp_pull(node->in[k], n);
+    double* sig  = node->in[0]->out;
+    double* fc   = node->in[1]->out;
+    double* qp   = node->in[2]->out;
+    double* gain = node->in[3]->out;
+    double* out  = node->out;
+    double w1 = node->state.eq.w1;
+    double w2 = node->state.eq.w2;
+
+    for (long i = 0; i < n; i++) {
+        eq_update(node, fc[i], qp[i], gain[i]);
+        double x = sig[i];
+        double y = node->state.eq.b0 * x + w1;
+        w1 = node->state.eq.b1 * x - node->state.eq.a1 * y + w2;
+        w2 = node->state.eq.b2 * x - node->state.eq.a2 * y;
+        out[i] = y;
+    }
+    node->state.eq.w1 = w1;
+    node->state.eq.w2 = w2;
+}
+
+/* ladder -- 4-pole lowpass with tanh-saturated resonance feedback.
+ * Inputs: signal, freq, res (0..1; near 1 self-oscillates) */
+static void pull_ladder(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    dsp_pull(node->in[1], n);
+    dsp_pull(node->in[2], n);
+    double* sig = node->in[0]->out;
+    double* fc  = node->in[1]->out;
+    double* res = node->in[2]->out;
+    double* out = node->out;
+    double* st  = node->state.ladder.s;
+    double s0 = st[0], s1 = st[1], s2 = st[2], s3 = st[3];
+    double inv_sr = node->state.ladder.inv_sr;
+
+    for (long i = 0; i < n; i++) {
+        if (fc[i] != node->state.ladder.last_fc) {
+            double f = fc[i];
+            if (f < 0.0) f = 0.0;
+            if (f > 0.45 / inv_sr) f = 0.45 / inv_sr;
+            node->state.ladder.last_fc = fc[i];
+            node->state.ladder.g = 1.0 - exp(-TWO_PI * f * inv_sr);
+        }
+        double g = node->state.ladder.g;
+        double r = res[i];
+        if (r < 0.0) r = 0.0;
+        double x = tanh(sig[i] - 4.0 * r * s3);
+        s0 += g * (x  - s0);
+        s1 += g * (s0 - s1);
+        s2 += g * (s1 - s2);
+        s3 += g * (s2 - s3);
+        out[i] = s3;
+    }
+    st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
+}
+
+/* --- feedback delays --- */
+
+/* read buf at d samples behind the next write position (d >= 1), linear interp */
+static inline double delay_read(const double* buf, long len, long wp, double d)
+{
+    long di = (long)d;
+    double frac = d - (double)di;
+    long r0 = wp - di;
+    if (r0 < 0) r0 += len;
+    long r1 = r0 - 1;
+    if (r1 < 0) r1 += len;
+    return buf[r0] + frac * (buf[r1] - buf[r0]);
+}
+
+static inline double clamp_delay(double d, long len)
+{
+    if (d < 1.0) d = 1.0;
+    if (d > (double)(len - 2)) d = (double)(len - 2);
+    return d;
+}
+
+static inline double clamp_gain(double g)
+{
+    if (g > 0.999) g = 0.999;
+    if (g < -0.999) g = -0.999;
+    return g;
+}
+
+/* comb -- feedback comb with one-pole damping in the loop.
+ * Inputs: signal, delay_samples, feedback (|fb| < 1), damp (0..1) */
+static void pull_comb(dsp_node* node, long n)
+{
+    for (int k = 0; k < 4; k++)
+        dsp_pull(node->in[k], n);
+    double* sig  = node->in[0]->out;
+    double* time = node->in[1]->out;
+    double* fbk  = node->in[2]->out;
+    double* damp = node->in[3]->out;
+    double* out  = node->out;
+    double* buf  = node->state.delay.buf;
+    long len     = node->state.delay.buf_len;
+    long wp      = node->state.delay.write_pos;
+    double lp    = node->state.delay.lp;
+
+    for (long i = 0; i < n; i++) {
+        double dl = delay_read(buf, len, wp, clamp_delay(time[i], len));
+        double dm = damp[i];
+        if (dm < 0.0) dm = 0.0;
+        if (dm > 1.0) dm = 1.0;
+        lp = dl + dm * (lp - dl);
+        double y = sig[i] + clamp_gain(fbk[i]) * lp;
+        buf[wp] = y;
+        out[i] = y;
+        if (++wp >= len) wp = 0;
+    }
+    node->state.delay.write_pos = wp;
+    node->state.delay.lp = lp;
+}
+
+/* allpass -- Schroeder allpass. Inputs: signal, delay_samples, gain (|g| < 1) */
+static void pull_allpass(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    dsp_pull(node->in[1], n);
+    dsp_pull(node->in[2], n);
+    double* sig  = node->in[0]->out;
+    double* time = node->in[1]->out;
+    double* gain = node->in[2]->out;
+    double* out  = node->out;
+    double* buf  = node->state.delay.buf;
+    long len     = node->state.delay.buf_len;
+    long wp      = node->state.delay.write_pos;
+
+    for (long i = 0; i < n; i++) {
+        double g = clamp_gain(gain[i]);
+        double wd = delay_read(buf, len, wp, clamp_delay(time[i], len));
+        double w = sig[i] + g * wd;
+        buf[wp] = w;
+        out[i] = wd - g * w;
+        if (++wp >= len) wp = 0;
+    }
+    node->state.delay.write_pos = wp;
+}
+
+/* counter -- counts rising edges, wrapping at max (max <= 0: no wrap).
+ * Outputs 0 until the first trigger, then 0, 1, 2, ... */
+static void pull_counter(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    dsp_pull(node->in[1], n);
+    double* trig = node->in[0]->out;
+    double* mx   = node->in[1]->out;
+    double* out  = node->out;
+    double count = node->state.counter.count;
+    double prev  = node->state.counter.prev_trig;
+
+    for (long i = 0; i < n; i++) {
+        if (trig[i] > 0.0 && prev <= 0.0) {
+            count += 1.0;
+            double m = floor(mx[i]);
+            if (m >= 1.0 && count >= m)
+                count = 0.0;
+        }
+        prev = trig[i];
+        out[i] = (count < 0.0) ? 0.0 : count;
+    }
+    node->state.counter.count = count;
+    node->state.counter.prev_trig = prev;
+}
+
 /* ---- op table for stateless ops ---- */
 
 typedef struct {
@@ -1203,9 +1698,179 @@ static const dsp_op_entry dsp_op_table[] = {
     { "a2db",  NULL,    DSP_A2DB,   pull_a2db,     1 },
     { "mtof",  NULL,    DSP_MTOF,   pull_mtof,     1 },
     { "ftom",  NULL,    DSP_FTOM,   pull_ftom,     1 },
+    { "tan",   NULL,    DSP_TAN,    pull_tan_fn,   1 },
+    { "atan",  NULL,    DSP_ATAN,   pull_atan_fn,  1 },
+    { "atan2", NULL,    DSP_ATAN2,  pull_atan2_fn, 2 },
+    { "hypot", NULL,    DSP_HYPOT,  pull_hypot_fn, 2 },
 };
 
 #define DSP_OP_TABLE_LEN (sizeof(dsp_op_table) / sizeof(dsp_op_table[0]))
+
+/* ---- stateful node table ---- */
+
+/* init fills node state beyond the zeroed default; returns 0 on alloc failure */
+typedef int (*dsp_init_fn)(dsp_node* nd, double sr, int idx);
+
+typedef struct {
+    const char*    name;
+    dsp_node_type  type;
+    dsp_pull_fn    pull;
+    int            n_inputs;
+    dsp_init_fn    init;      /* NULL if zeroed state suffices */
+} dsp_stateful_entry;
+
+#define GOLDEN 0x9E3779B97F4A7C15ULL
+
+static int init_osc(dsp_node* nd, double sr, int idx)     { (void)idx; nd->state.osc.inv_sr = 1.0 / sr; return 1; }
+static int init_sync(dsp_node* nd, double sr, int idx)    { (void)idx; nd->state.sync.inv_sr = 1.0 / sr; return 1; }
+static int init_impulse(dsp_node* nd, double sr, int idx)
+{
+    (void)idx;
+    nd->state.impulse.inv_sr = 1.0 / sr;
+    nd->state.impulse.pending = 1;
+    return 1;
+}
+static int init_noise(dsp_node* nd, double sr, int idx)
+{
+    (void)sr;
+    nd->state.rng_state = 0x12345678ABCDEF01ULL ^ ((uint64_t)idx * GOLDEN);
+    return 1;
+}
+static int init_pink(dsp_node* nd, double sr, int idx)
+{
+    (void)sr;
+    nd->state.pink.rng = 0xABCDEF0123456789ULL ^ ((uint64_t)idx * GOLDEN);
+    return 1;
+}
+static int init_brown(dsp_node* nd, double sr, int idx)
+{
+    (void)sr;
+    nd->state.brown.rng = 0x0F1E2D3C4B5A6978ULL ^ ((uint64_t)idx * GOLDEN);
+    return 1;
+}
+static int init_dust(dsp_node* nd, double sr, int idx)
+{
+    nd->state.dust.rng = 0x9876543210FEDCBAULL ^ ((uint64_t)idx * GOLDEN);
+    nd->state.dust.inv_sr = 1.0 / sr;
+    return 1;
+}
+static int init_decay(dsp_node* nd, double sr, int idx)   { (void)idx; nd->state.decay.inv_sr = 1.0 / sr; return 1; }
+static int init_line(dsp_node* nd, double sr, int idx)    { (void)idx; nd->state.line.inv_sr = 1.0 / sr; return 1; }
+static int init_ar(dsp_node* nd, double sr, int idx)      { (void)idx; nd->state.ar.inv_sr = 1.0 / sr; return 1; }
+static int init_adsr(dsp_node* nd, double sr, int idx)    { (void)idx; nd->state.adsr.inv_sr = 1.0 / sr; return 1; }
+static int init_slew(dsp_node* nd, double sr, int idx)    { (void)idx; nd->state.slew.inv_sr = 1.0 / sr; return 1; }
+static int init_follow(dsp_node* nd, double sr, int idx)
+{
+    (void)idx;
+    nd->state.follow.inv_sr = 1.0 / sr;
+    nd->state.follow.last_atk = NAN;
+    nd->state.follow.last_rel = NAN;
+    return 1;
+}
+static int init_onepole(dsp_node* nd, double sr, int idx)
+{
+    (void)idx;
+    nd->state.onepole.inv_sr = 1.0 / sr;
+    nd->state.onepole.last_p = NAN;
+    return 1;
+}
+static int init_svf(dsp_node* nd, double sr, int idx)
+{
+    (void)idx;
+    nd->state.svf.inv_sr = 1.0 / sr;
+    nd->state.svf.last_fc = NAN;
+    nd->state.svf.last_q = NAN;
+    return 1;
+}
+static int init_eq(dsp_node* nd, double sr, int idx)
+{
+    (void)idx;
+    nd->state.eq.inv_sr = 1.0 / sr;
+    nd->state.eq.last_fc = NAN;
+    nd->state.eq.last_q = NAN;
+    nd->state.eq.last_gain = NAN;
+    return 1;
+}
+static int init_ladder(dsp_node* nd, double sr, int idx)
+{
+    (void)idx;
+    nd->state.ladder.inv_sr = 1.0 / sr;
+    nd->state.ladder.last_fc = NAN;
+    return 1;
+}
+static int init_delaybuf(dsp_node* nd, double sr, int idx)
+{
+    (void)idx;
+    long max_delay = (long)(4.0 * sr);
+    if (max_delay < 4) max_delay = 4;
+    nd->state.delay.buf = (double*)DSP_ALLOC(max_delay * sizeof(double));
+    if (!nd->state.delay.buf)
+        return 0;
+    memset(nd->state.delay.buf, 0, max_delay * sizeof(double));
+    nd->state.delay.buf_len = max_delay;
+    return 1;
+}
+static int init_counter(dsp_node* nd, double sr, int idx)
+{
+    (void)sr; (void)idx;
+    nd->state.counter.count = -1.0;
+    return 1;
+}
+
+static const dsp_stateful_entry dsp_stateful_table[] = {
+    /* generators */
+    { "sinosc",     DSP_SINOSC,     pull_sinosc,     1, init_osc },
+    { "phasor",     DSP_PHASOR,     pull_phasor,     1, init_osc },
+    { "noise",      DSP_NOISE,      pull_noise,      0, init_noise },
+    { "pink",       DSP_PINK,       pull_pink,       0, init_pink },
+    { "brown",      DSP_BROWN,      pull_brown,      0, init_brown },
+    { "dust",       DSP_DUST,       pull_dust,       1, init_dust },
+    { "tri",        DSP_TRI,        pull_tri,        1, init_osc },
+    { "saw",        DSP_SAW,        pull_saw,        1, init_osc },
+    { "pulse",      DSP_PULSE,      pull_pulse,      2, init_osc },
+    { "sawbl",      DSP_SAWBL,      pull_sawbl,      1, init_osc },
+    { "pulsebl",    DSP_PULSEBL,    pull_pulsebl,    2, init_osc },
+    { "syncphasor", DSP_SYNCPHASOR, pull_syncphasor, 2, init_sync },
+    { "impulse",    DSP_IMPULSE,    pull_impulse,    1, init_impulse },
+    /* envelopes */
+    { "decay",      DSP_DECAY,      pull_decay,      2, init_decay },
+    { "line",       DSP_LINE,       pull_line,       2, init_line },
+    { "ar",         DSP_AR,         pull_ar,         3, init_ar },
+    { "adsr",       DSP_ADSR,       pull_adsr,       5, init_adsr },
+    { "follow",     DSP_FOLLOW,     pull_follow,     3, init_follow },
+    /* filters */
+    { "onepole",    DSP_ONEPOLE,    pull_onepole,    2, init_onepole },
+    { "hp1",        DSP_HP1,        pull_hp1,        2, init_onepole },
+    { "lag",        DSP_LAG,        pull_lag,        2, init_onepole },
+    { "slew",       DSP_SLEW,       pull_slew,       3, init_slew },
+    { "svflp",      DSP_SVFLP,      pull_svflp,      3, init_svf },
+    { "svfhp",      DSP_SVFHP,      pull_svfhp,      3, init_svf },
+    { "svfbp",      DSP_SVFBP,      pull_svfbp,      3, init_svf },
+    { "svfnotch",   DSP_SVFNOTCH,   pull_svfnotch,   3, init_svf },
+    { "biquad",     DSP_BIQUAD,     pull_biquad,     6, NULL },
+    { "peq",        DSP_PEQ,        pull_rbj,        4, init_eq },
+    { "lowshelf",   DSP_LOWSHELF,   pull_rbj,        4, init_eq },
+    { "highshelf",  DSP_HIGHSHELF,  pull_rbj,        4, init_eq },
+    { "ladder",     DSP_LADDER,     pull_ladder,     3, init_ladder },
+    /* delays */
+    { "delay",      DSP_DELAY,      pull_delay,      2, init_delaybuf },
+    { "delayf",     DSP_DELAYF,     pull_delayf,     2, init_delaybuf },
+    { "delayc",     DSP_DELAYC,     pull_delayc,     2, init_delaybuf },
+    { "comb",       DSP_COMB,       pull_comb,       4, init_delaybuf },
+    { "allpass",    DSP_ALLPASS,    pull_allpass,    3, init_delaybuf },
+    /* utilities */
+    { "sah",        DSP_SAH,        pull_sah,        2, NULL },
+    { "latch",      DSP_LATCH,      pull_latch,      1, NULL },
+    { "counter",    DSP_COUNTER,    pull_counter,    2, init_counter },
+};
+
+#define DSP_STATEFUL_TABLE_LEN (sizeof(dsp_stateful_table) / sizeof(dsp_stateful_table[0]))
+
+static int node_has_delay_buf(dsp_node_type t)
+{
+    return t == DSP_DELAY || t == DSP_DELAYF || t == DSP_DELAYC ||
+           t == DSP_COMB || t == DSP_ALLPASS;
+}
 
 /* ---- compiler helpers ---- */
 
@@ -1218,15 +1883,46 @@ static void set_err(char* err, int errlen, const char* fmt, ...)
     va_end(ap);
 }
 
+static int is_input_sym(const char* s)
+{
+    return s[0] == 'i' && s[1] == 'n' && isdigit((unsigned char)s[2]) && s[3] == '\0';
+}
+
+static int is_fb_sym(const char* s)
+{
+    return (strncmp(s, "fbread", 6) == 0 && s[6] >= '1' && s[6] <= '4' && s[7] == '\0') ||
+           (strncmp(s, "fbwrite", 7) == 0 && s[7] >= '1' && s[7] <= '4' && s[8] == '\0');
+}
+
+/* keywords the compiler handles before any name lookup */
+static int is_reserved(const char* s)
+{
+    static const char* kw[] = {
+        "let", "param", "sr", "ms",
+        "dup", "swap", "pop", "drop", "over", "rot", "nip", "tuck", "dup2",
+    };
+    for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
+        if (strcmp(s, kw[i]) == 0) return 1;
+    return is_input_sym(s) || is_fb_sym(s);
+}
+
+static int is_ident(const char* s)
+{
+    return isalpha((unsigned char)s[0]) || s[0] == '_';
+}
+
 /* ---- compiler ---- */
 
-/* Fetch next token, popping tokenizer stack on end-of-body */
-static dsp_token tok_next_stacked(dsp_tokenizer* stack, int* depth)
+/* Fetch next token, popping tokenizer stack on end-of-body.
+ * Leaving a function body discards the let bindings it made. */
+static dsp_token tok_next_stacked(dsp_tokenizer* stack, int* depth,
+                                  const int* scope_base, int* nbindings)
 {
     while (*depth >= 0) {
         dsp_token tok = tok_next(&stack[*depth]);
         if (tok.type != TOK_END || *depth == 0)
             return tok;
+        *nbindings = scope_base[*depth];
         (*depth)--;   /* pop finished function body, resume caller */
     }
     dsp_token end;
@@ -1263,8 +1959,12 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
     int nbindings = 0;
 
     dsp_tokenizer tok_stack[DSP_MAX_CALL_DEPTH];
+    int scope_base[DSP_MAX_CALL_DEPTH];
     int tok_depth = 0;
     tok_init(&tok_stack[0], expr);
+    scope_base[0] = 0;
+
+    #define NEXT_TOKEN() tok_next_stacked(tok_stack, &tok_depth, scope_base, &nbindings)
 
     #define PUSH_NODE(nd) do { \
         if (sp >= DSP_MAX_NODES) { \
@@ -1282,10 +1982,29 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
         (dst) = stack[--sp]; \
     } while(0)
 
+    #define NEED(k) do { \
+        if (sp < (k)) { \
+            set_err(err, errlen, "stack underflow at '%s'", tok.symbol); \
+            goto fail; \
+        } \
+    } while(0)
+
+    #define BIND(nm, nd) do { \
+        if (nbindings >= DSP_MAX_BINDINGS) { \
+            set_err(err, errlen, "too many let bindings (max %d)", DSP_MAX_BINDINGS); \
+            goto fail; \
+        } \
+        strncpy(bindings[nbindings].name, (nm), 63); \
+        bindings[nbindings].name[63] = '\0'; \
+        bindings[nbindings].node = (nd); \
+        nbindings++; \
+    } while(0)
+
+    /* every token allocates at most one node; the loop checks capacity first */
     #define ALLOC_NODE() (&g->nodes[g->node_count++])
 
     for (;;) {
-        dsp_token tok = tok_next_stacked(tok_stack, &tok_depth);
+        dsp_token tok = NEXT_TOKEN();
 
         if (tok.type == TOK_END)
             break;
@@ -1309,7 +2028,7 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
         const char* sym = tok.symbol;
 
         /* input references: in1..in8 */
-        if (sym[0] == 'i' && sym[1] == 'n' && isdigit((unsigned char)sym[2]) && sym[3] == '\0') {
+        if (is_input_sym(sym)) {
             int idx = sym[2] - '1';  /* in1 -> 0, in2 -> 1, etc. */
             if (idx < 0 || idx > 7) {
                 set_err(err, errlen, "invalid input '%s' (use in1..in8)", sym);
@@ -1325,23 +2044,24 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
         }
 
         /* feedback read: fbread1..fbread4 */
-        if (strncmp(sym, "fbread", 6) == 0 && sym[6] >= '1' && sym[6] <= '4' && sym[7] == '\0') {
-            int bus = sym[6] - '1';
+        if (strncmp(sym, "fbread", 6) == 0 && is_fb_sym(sym)) {
             dsp_node* nd = ALLOC_NODE();
             nd->type = DSP_FBREAD;
             nd->pull = pull_fbread;
             nd->n_inputs = 0;
-            nd->state.fb.bus_idx = bus;
+            nd->state.fb.bus_idx = sym[6] - '1';
             PUSH_NODE(nd);
             continue;
         }
 
         /* feedback write: fbwrite1..fbwrite4 (sink: pops 1, pushes 0) */
-        if (strncmp(sym, "fbwrite", 7) == 0 && sym[7] >= '1' && sym[7] <= '4' && sym[8] == '\0') {
+        if (strncmp(sym, "fbwrite", 7) == 0 && is_fb_sym(sym)) {
             int bus = sym[7] - '1';
-            if (g->fb_writer_count >= DSP_MAX_FB_BUSES) {
-                set_err(err, errlen, "too many fbwrite nodes (max %d)", DSP_MAX_FB_BUSES);
-                goto fail;
+            for (int i = 0; i < g->fb_writer_count; i++) {
+                if (g->fb_writers[i]->state.fb.bus_idx == bus) {
+                    set_err(err, errlen, "'%s' used more than once", sym);
+                    goto fail;
+                }
             }
             dsp_node* nd = ALLOC_NODE();
             nd->type = DSP_FBWRITE;
@@ -1356,46 +2076,31 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
 
         /* compile-time stack manipulation (no nodes allocated) */
         if (strcmp(sym, "dup") == 0) {
-            if (sp < 1) {
-                set_err(err, errlen, "stack underflow at 'dup'");
-                goto fail;
-            }
+            NEED(1);
             dsp_node* top = stack[sp - 1];
             PUSH_NODE(top);
             continue;
         }
         if (strcmp(sym, "swap") == 0) {
-            if (sp < 2) {
-                set_err(err, errlen, "stack underflow at 'swap'");
-                goto fail;
-            }
+            NEED(2);
             dsp_node* tmp = stack[sp - 1];
             stack[sp - 1] = stack[sp - 2];
             stack[sp - 2] = tmp;
             continue;
         }
         if (strcmp(sym, "pop") == 0 || strcmp(sym, "drop") == 0) {
-            if (sp < 1) {
-                set_err(err, errlen, "stack underflow at '%s'", sym);
-                goto fail;
-            }
+            NEED(1);
             sp--;
             continue;
         }
         if (strcmp(sym, "over") == 0) {
-            if (sp < 2) {
-                set_err(err, errlen, "stack underflow at 'over'");
-                goto fail;
-            }
+            NEED(2);
             dsp_node* second = stack[sp - 2];
             PUSH_NODE(second);
             continue;
         }
         if (strcmp(sym, "rot") == 0) {
-            if (sp < 3) {
-                set_err(err, errlen, "stack underflow at 'rot'");
-                goto fail;
-            }
+            NEED(3);
             /* a b c -> b c a */
             dsp_node* a = stack[sp - 3];
             stack[sp - 3] = stack[sp - 2];
@@ -1403,357 +2108,238 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
             stack[sp - 1] = a;
             continue;
         }
+        if (strcmp(sym, "nip") == 0) {
+            /* a b -> b */
+            NEED(2);
+            stack[sp - 2] = stack[sp - 1];
+            sp--;
+            continue;
+        }
+        if (strcmp(sym, "tuck") == 0) {
+            /* a b -> b a b */
+            NEED(2);
+            dsp_node* a = stack[sp - 2];
+            dsp_node* b = stack[sp - 1];
+            stack[sp - 2] = b;
+            stack[sp - 1] = a;
+            PUSH_NODE(b);
+            continue;
+        }
+        if (strcmp(sym, "dup2") == 0) {
+            /* a b -> a b a b ("2dup" would tokenize as 2 dup) */
+            NEED(2);
+            dsp_node* a = stack[sp - 2];
+            dsp_node* b = stack[sp - 1];
+            PUSH_NODE(a);
+            PUSH_NODE(b);
+            continue;
+        }
 
         /* let bindings: <expr> let <name>  OR  <exprs> let | n1 n2 ... | */
         if (strcmp(sym, "let") == 0) {
-            dsp_token peek = tok_next_stacked(tok_stack, &tok_depth);
+            dsp_token peek = NEXT_TOKEN();
 
             if (peek.type == TOK_SYMBOL && strcmp(peek.symbol, "|") == 0) {
                 /* multi-name: let | name1 name2 ... | */
                 while (1) {
-                    dsp_token name_tok = tok_next_stacked(tok_stack, &tok_depth);
+                    dsp_token name_tok = NEXT_TOKEN();
                     if (name_tok.type == TOK_SYMBOL && strcmp(name_tok.symbol, "|") == 0)
                         break;
-                    if (name_tok.type != TOK_SYMBOL || !isalpha((unsigned char)name_tok.symbol[0])) {
+                    if (name_tok.type != TOK_SYMBOL || !is_ident(name_tok.symbol)) {
                         set_err(err, errlen, "'let |' expected name or '|'");
+                        goto fail;
+                    }
+                    if (is_reserved(name_tok.symbol)) {
+                        set_err(err, errlen, "'%s' is reserved", name_tok.symbol);
                         goto fail;
                     }
                     if (sp < 1) {
                         set_err(err, errlen, "stack underflow at 'let'");
                         goto fail;
                     }
-                    if (nbindings >= DSP_MAX_BINDINGS) {
-                        set_err(err, errlen, "too many let bindings (max %d)", DSP_MAX_BINDINGS);
-                        goto fail;
-                    }
-                    strncpy(bindings[nbindings].name, name_tok.symbol, 63);
-                    bindings[nbindings].name[63] = '\0';
-                    bindings[nbindings].node = stack[--sp];
-                    nbindings++;
+                    BIND(name_tok.symbol, stack[--sp]);
                 }
             } else {
-                /* single-name: let <name> (backward compatible) */
-                if (peek.type != TOK_SYMBOL) {
+                /* single-name: let <name> */
+                if (peek.type != TOK_SYMBOL || !is_ident(peek.symbol)) {
                     set_err(err, errlen, "'let' must be followed by a name");
+                    goto fail;
+                }
+                if (is_reserved(peek.symbol)) {
+                    set_err(err, errlen, "'%s' is reserved", peek.symbol);
                     goto fail;
                 }
                 if (sp < 1) {
                     set_err(err, errlen, "stack underflow at 'let'");
                     goto fail;
                 }
-                if (nbindings >= DSP_MAX_BINDINGS) {
-                    set_err(err, errlen, "too many let bindings (max %d)", DSP_MAX_BINDINGS);
-                    goto fail;
-                }
-                strncpy(bindings[nbindings].name, peek.symbol, 63);
-                bindings[nbindings].name[63] = '\0';
-                bindings[nbindings].node = stack[--sp];
-                nbindings++;
+                BIND(peek.symbol, stack[--sp]);
             }
             continue;
         }
 
-        /* look up in stateless op table */
-        int found = 0;
-        for (int ti = 0; ti < (int)DSP_OP_TABLE_LEN; ti++) {
-            const dsp_op_entry* e = &dsp_op_table[ti];
-            if (strcmp(sym, e->name) == 0 ||
-                (e->alias && strcmp(sym, e->alias) == 0)) {
-                dsp_node* nd = ALLOC_NODE();
-                nd->type = e->type;
-                nd->pull = e->pull;
-                nd->n_inputs = e->n_inputs;
-                /* pop inputs in reverse order */
-                for (int k = e->n_inputs - 1; k >= 0; k--) {
-                    POP_NODE(nd->in[k]);
+        /* named runtime parameter: <default> param <name> -- pushes and binds it */
+        if (strcmp(sym, "param") == 0) {
+            dsp_token name_tok = NEXT_TOKEN();
+            if (name_tok.type != TOK_SYMBOL || !is_ident(name_tok.symbol)) {
+                set_err(err, errlen, "'param' must be followed by a name");
+                goto fail;
+            }
+            const char* pname = name_tok.symbol;
+            if (is_reserved(pname)) {
+                set_err(err, errlen, "'%s' is reserved", pname);
+                goto fail;
+            }
+            if (strlen(pname) >= DSP_PARAM_NAME_LEN) {
+                set_err(err, errlen, "param name too long (max %d chars)", DSP_PARAM_NAME_LEN - 1);
+                goto fail;
+            }
+            dsp_node* dn;
+            POP_NODE(dn);
+            if (dn->type != DSP_CONST) {
+                set_err(err, errlen, "param '%s': default must be a number", pname);
+                goto fail;
+            }
+            double v = dn->state.constant;
+
+            dsp_node* pn = NULL;
+            for (int i = 0; i < g->node_count; i++) {
+                dsp_node* nd = &g->nodes[i];
+                if (nd->type == DSP_PARAM && strcmp(nd->state.param.p->name, pname) == 0) {
+                    if (nd->state.param.p->deflt != v) {
+                        set_err(err, errlen, "param '%s' redeclared with a different default", pname);
+                        goto fail;
+                    }
+                    pn = nd;
+                    break;
                 }
-                PUSH_NODE(nd);
-                found = 1;
+            }
+            if (!pn) {
+                if (g->param_count >= DSP_MAX_PARAMS) {
+                    set_err(err, errlen, "too many params (max %d)", DSP_MAX_PARAMS);
+                    goto fail;
+                }
+                dsp_param* p = &g->params[g->param_count++];
+                strcpy(p->name, pname);
+                atomic_init(&p->target, v);
+                p->current = v;
+                p->deflt = v;
+                p->coeff = 1.0 - exp(-1.0 / (DSP_PARAM_SMOOTH_S * sr));
+                pn = ALLOC_NODE();
+                pn->type = DSP_PARAM;
+                pn->pull = pull_param;
+                pn->n_inputs = 0;
+                pn->state.param.p = p;
+            }
+            BIND(pname, pn);
+            PUSH_NODE(pn);
+            continue;
+        }
+
+        /* sample rate constant */
+        if (strcmp(sym, "sr") == 0) {
+            dsp_node* nd = ALLOC_NODE();
+            nd->type = DSP_CONST;
+            nd->pull = pull_const;
+            nd->n_inputs = 0;
+            nd->state.constant = sr;
+            PUSH_NODE(nd);
+            continue;
+        }
+
+        /* milliseconds -> samples */
+        if (strcmp(sym, "ms") == 0) {
+            dsp_node* nd = ALLOC_NODE();
+            nd->type = DSP_MS;
+            nd->pull = pull_ms;
+            nd->n_inputs = 1;
+            nd->state.constant = sr * 0.001;
+            POP_NODE(nd->in[0]);
+            PUSH_NODE(nd);
+            continue;
+        }
+
+        /* let bindings shadow functions and builtins (reverse order for shadowing) */
+        int bound = 0;
+        for (int bi = nbindings - 1; bi >= 0; bi--) {
+            if (strcmp(sym, bindings[bi].name) == 0) {
+                PUSH_NODE(bindings[bi].node);
+                bound = 1;
                 break;
             }
         }
-        if (found) continue;
+        if (bound) continue;
 
-        /* stateful generators (need custom state init) */
-        if (strcmp(sym, "sinosc") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_SINOSC; nd->pull = pull_sinosc; nd->n_inputs = 1;
-            nd->state.osc.phase = 0.0;
-            nd->state.osc.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "phasor") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_PHASOR; nd->pull = pull_phasor; nd->n_inputs = 1;
-            nd->state.osc.phase = 0.0;
-            nd->state.osc.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "noise") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_NOISE; nd->pull = pull_noise; nd->n_inputs = 0;
-            nd->state.rng_state = 0x12345678ABCDEF01ULL ^ ((uint64_t)(g->node_count) * 0x9E3779B97F4A7C15ULL);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "pink") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_PINK; nd->pull = pull_pink; nd->n_inputs = 0;
-            nd->state.pink.b0 = 0.0;
-            nd->state.pink.b1 = 0.0;
-            nd->state.pink.b2 = 0.0;
-            nd->state.pink.rng = 0xABCDEF0123456789ULL ^ ((uint64_t)(g->node_count) * 0x9E3779B97F4A7C15ULL);
-            nd->state.pink.counter = 0;
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "dust") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_DUST; nd->pull = pull_dust; nd->n_inputs = 1;
-            nd->state.dust.rng = 0x9876543210FEDCBAULL ^ ((uint64_t)(g->node_count) * 0x9E3779B97F4A7C15ULL);
-            nd->state.dust.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "tri") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_TRI; nd->pull = pull_tri; nd->n_inputs = 1;
-            nd->state.osc.phase = 0.0;
-            nd->state.osc.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "saw") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_SAW; nd->pull = pull_saw; nd->n_inputs = 1;
-            nd->state.osc.phase = 0.0;
-            nd->state.osc.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "pulse") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_PULSE; nd->pull = pull_pulse; nd->n_inputs = 2;
-            nd->state.osc.phase = 0.0;
-            nd->state.osc.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-
-        /* envelope */
-        } else if (strcmp(sym, "decay") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_DECAY; nd->pull = pull_decay; nd->n_inputs = 2;
-            nd->state.decay.env = 0.0;
-            nd->state.decay.prev_trig = 0.0;
-            nd->state.decay.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-
-        } else if (strcmp(sym, "line") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_LINE; nd->pull = pull_line; nd->n_inputs = 2;
-            nd->state.line.phase = 0.0;
-            nd->state.line.prev_trig = 0.0;
-            nd->state.line.inv_sr = 1.0 / sr;
-            nd->state.line.active = 0;
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "ar") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_AR; nd->pull = pull_ar; nd->n_inputs = 3;
-            nd->state.ar.env = 0.0;
-            nd->state.ar.prev_trig = 0.0;
-            nd->state.ar.inv_sr = 1.0 / sr;
-            nd->state.ar.stage = 0;
-            POP_NODE(nd->in[2]);
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-
-        /* filters */
-        } else if (strcmp(sym, "onepole") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_ONEPOLE; nd->pull = pull_onepole; nd->n_inputs = 2;
-            nd->state.onepole.y1 = 0.0;
-            nd->state.onepole.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "hp1") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_HP1; nd->pull = pull_hp1; nd->n_inputs = 2;
-            nd->state.onepole.y1 = 0.0;
-            nd->state.onepole.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "lag") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_LAG; nd->pull = pull_lag; nd->n_inputs = 2;
-            nd->state.onepole.y1 = 0.0;
-            nd->state.onepole.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "slew") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_SLEW; nd->pull = pull_slew; nd->n_inputs = 3;
-            nd->state.slew.y1 = 0.0;
-            nd->state.slew.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[2]);
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "svflp") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_SVFLP; nd->pull = pull_svflp; nd->n_inputs = 3;
-            nd->state.svf.ic1eq = 0.0;
-            nd->state.svf.ic2eq = 0.0;
-            nd->state.svf.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[2]);
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "svfhp") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_SVFHP; nd->pull = pull_svfhp; nd->n_inputs = 3;
-            nd->state.svf.ic1eq = 0.0;
-            nd->state.svf.ic2eq = 0.0;
-            nd->state.svf.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[2]);
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "svfbp") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_SVFBP; nd->pull = pull_svfbp; nd->n_inputs = 3;
-            nd->state.svf.ic1eq = 0.0;
-            nd->state.svf.ic2eq = 0.0;
-            nd->state.svf.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[2]);
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "svfnotch") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_SVFNOTCH; nd->pull = pull_svfnotch; nd->n_inputs = 3;
-            nd->state.svf.ic1eq = 0.0;
-            nd->state.svf.ic2eq = 0.0;
-            nd->state.svf.inv_sr = 1.0 / sr;
-            POP_NODE(nd->in[2]);
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "biquad") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_BIQUAD; nd->pull = pull_biquad; nd->n_inputs = 6;
-            nd->state.biquad.w1 = 0.0;
-            nd->state.biquad.w2 = 0.0;
-            POP_NODE(nd->in[5]);
-            POP_NODE(nd->in[4]);
-            POP_NODE(nd->in[3]);
-            POP_NODE(nd->in[2]);
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-
-        /* delay */
-        } else if (strcmp(sym, "delay") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_DELAY; nd->pull = pull_delay; nd->n_inputs = 2;
-            long max_delay = (long)(4.0 * sr);
-            if (max_delay < 1) max_delay = 1;
-            nd->state.delay.buf = (double*)DSP_ALLOC(max_delay * sizeof(double));
-            if (!nd->state.delay.buf) {
-                set_err(err, errlen, "delay buffer allocation failed");
-                goto fail;
-            }
-            memset(nd->state.delay.buf, 0, max_delay * sizeof(double));
-            nd->state.delay.buf_len = max_delay;
-            nd->state.delay.write_pos = 0;
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-
-        } else if (strcmp(sym, "delayf") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_DELAYF; nd->pull = pull_delayf; nd->n_inputs = 2;
-            long max_delay = (long)(4.0 * sr);
-            if (max_delay < 1) max_delay = 1;
-            nd->state.delay.buf = (double*)DSP_ALLOC(max_delay * sizeof(double));
-            if (!nd->state.delay.buf) {
-                set_err(err, errlen, "delay buffer allocation failed");
-                goto fail;
-            }
-            memset(nd->state.delay.buf, 0, max_delay * sizeof(double));
-            nd->state.delay.buf_len = max_delay;
-            nd->state.delay.write_pos = 0;
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-
-        } else if (strcmp(sym, "delayc") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_DELAYC; nd->pull = pull_delayc; nd->n_inputs = 2;
-            long max_delay = (long)(4.0 * sr);
-            if (max_delay < 1) max_delay = 1;
-            nd->state.delay.buf = (double*)DSP_ALLOC(max_delay * sizeof(double));
-            if (!nd->state.delay.buf) {
-                set_err(err, errlen, "delay buffer allocation failed");
-                goto fail;
-            }
-            memset(nd->state.delay.buf, 0, max_delay * sizeof(double));
-            nd->state.delay.buf_len = max_delay;
-            nd->state.delay.write_pos = 0;
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-
-        /* utilities */
-        } else if (strcmp(sym, "sah") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_SAH; nd->pull = pull_sah; nd->n_inputs = 2;
-            nd->state.sah.held = 0.0;
-            nd->state.sah.prev_trig = 0.0;
-            POP_NODE(nd->in[1]);
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-        } else if (strcmp(sym, "latch") == 0) {
-            dsp_node* nd = ALLOC_NODE();
-            nd->type = DSP_LATCH; nd->pull = pull_latch; nd->n_inputs = 1;
-            nd->state.latch.held = 0.0;
-            POP_NODE(nd->in[0]);
-            PUSH_NODE(nd);
-
-        } else {
-            /* check let bindings (reverse order for shadowing) */
-            int bound = 0;
-            for (int bi = nbindings - 1; bi >= 0; bi--) {
-                if (strcmp(sym, bindings[bi].name) == 0) {
-                    PUSH_NODE(bindings[bi].node);
+        /* compile-time functions shadow builtins */
+        if (funcs) {
+            for (int fi = 0; fi < funcs->count; fi++) {
+                if (strcmp(sym, funcs->funcs[fi].name) == 0) {
+                    if (tok_depth >= DSP_MAX_CALL_DEPTH - 1) {
+                        set_err(err, errlen, "function call too deep (max %d)", DSP_MAX_CALL_DEPTH);
+                        goto fail;
+                    }
+                    tok_depth++;
+                    scope_base[tok_depth] = nbindings;
+                    tok_init(&tok_stack[tok_depth], funcs->funcs[fi].body);
                     bound = 1;
                     break;
                 }
             }
-            if (!bound && funcs) {
-                for (int fi = 0; fi < funcs->count; fi++) {
-                    if (strcmp(sym, funcs->funcs[fi].name) == 0) {
-                        if (tok_depth >= DSP_MAX_CALL_DEPTH - 1) {
-                            set_err(err, errlen, "function call too deep (max %d)", DSP_MAX_CALL_DEPTH);
-                            goto fail;
-                        }
-                        tok_depth++;
-                        tok_init(&tok_stack[tok_depth], funcs->funcs[fi].body);
-                        bound = 1;
-                        break;
-                    }
-                }
-            }
-            if (!bound) {
-                set_err(err, errlen, "unknown token '%s'", sym);
-                goto fail;
+        }
+        if (bound) continue;
+
+        /* stateless ops */
+        const dsp_op_entry* op = NULL;
+        for (int ti = 0; ti < (int)DSP_OP_TABLE_LEN; ti++) {
+            const dsp_op_entry* e = &dsp_op_table[ti];
+            if (strcmp(sym, e->name) == 0 || (e->alias && strcmp(sym, e->alias) == 0)) {
+                op = e;
+                break;
             }
         }
+        if (op) {
+            dsp_node* nd = ALLOC_NODE();
+            nd->type = op->type;
+            nd->pull = op->pull;
+            nd->n_inputs = op->n_inputs;
+            for (int k = op->n_inputs - 1; k >= 0; k--)
+                POP_NODE(nd->in[k]);
+            PUSH_NODE(nd);
+            continue;
+        }
+
+        /* stateful nodes */
+        const dsp_stateful_entry* se = NULL;
+        for (int ti = 0; ti < (int)DSP_STATEFUL_TABLE_LEN; ti++) {
+            if (strcmp(sym, dsp_stateful_table[ti].name) == 0) {
+                se = &dsp_stateful_table[ti];
+                break;
+            }
+        }
+        if (se) {
+            dsp_node* nd = ALLOC_NODE();
+            nd->type = se->type;
+            nd->pull = se->pull;
+            nd->n_inputs = se->n_inputs;
+            if (se->init && !se->init(nd, sr, g->node_count)) {
+                set_err(err, errlen, "'%s' buffer allocation failed", sym);
+                goto fail;
+            }
+            for (int k = se->n_inputs - 1; k >= 0; k--)
+                POP_NODE(nd->in[k]);
+            PUSH_NODE(nd);
+            continue;
+        }
+
+        set_err(err, errlen, "unknown token '%s'", sym);
+        goto fail;
     }
 
+    #undef NEXT_TOKEN
     #undef PUSH_NODE
     #undef POP_NODE
+    #undef NEED
+    #undef BIND
     #undef ALLOC_NODE
 
     /* multi-output: expression may leave 1..DSP_MAX_OUTPUTS values on stack */
@@ -1798,6 +2384,8 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
         case DSP_MIN:    result = (a < b) ? a : b; break;
         case DSP_MAX_OP: result = (a > b) ? a : b; break;
         case DSP_MOD:    result = (b != 0.0) ? fmod(a, b) : 0.0; break;
+        case DSP_ATAN2:  result = atan2(a, b); break;
+        case DSP_HYPOT:  result = hypot(a, b); break;
         /* comparison */
         case DSP_GT:     result = (a >  b) ? 1.0 : 0.0; break;
         case DSP_LT:     result = (a <  b) ? 1.0 : 0.0; break;
@@ -1813,6 +2401,8 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
         case DSP_ABS:    result = fabs(a); break;
         case DSP_SIN:    result = sin(a); break;
         case DSP_COS:    result = cos(a); break;
+        case DSP_TAN:    result = tan(a); break;
+        case DSP_ATAN:   result = atan(a); break;
         case DSP_TANH:   result = tanh(a); break;
         case DSP_EXP:    result = exp(a); break;
         case DSP_LOG:    result = (a > 0.0) ? log(a) : 0.0; break;
@@ -1827,6 +2417,7 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
         case DSP_A2DB:   { double v = fabs(a); result = (v > 0.0) ? 20.0 * log10(v) : -120.0; break; }
         case DSP_MTOF:   result = 440.0 * pow(2.0, (a - 69.0) / 12.0); break;
         case DSP_FTOM:   result = (a > 0.0) ? 69.0 + 12.0 * log2(a / 440.0) : 0.0; break;
+        case DSP_MS:     result = a * nd->state.constant; break;
         default:         continue; /* stateful node -- skip */
         }
 
@@ -1854,9 +2445,12 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
         }
     }
 
-    /* allocate feedback bus buffers */
-    for (int i = 0; i < g->fb_writer_count; i++) {
-        int bus = g->fb_writers[i]->state.fb.bus_idx;
+    /* allocate feedback bus buffers for every bus that is read or written */
+    for (int i = 0; i < g->node_count; i++) {
+        dsp_node_type t = g->nodes[i].type;
+        if (t != DSP_FBREAD && t != DSP_FBWRITE)
+            continue;
+        int bus = g->nodes[i].state.fb.bus_idx;
         if (!g->fb_bufs[bus]) {
             g->fb_bufs[bus] = (double*)DSP_ALLOC(vs * sizeof(double));
             if (!g->fb_bufs[bus]) {
@@ -1866,36 +2460,11 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
             memset(g->fb_bufs[bus], 0, vs * sizeof(double));
         }
     }
-    /* also allocate for fbread nodes that reference buses without writers */
-    for (int i = 0; i < g->node_count; i++) {
-        if (g->nodes[i].type == DSP_FBREAD) {
-            int bus = g->nodes[i].state.fb.bus_idx;
-            if (!g->fb_bufs[bus]) {
-                g->fb_bufs[bus] = (double*)DSP_ALLOC(vs * sizeof(double));
-                if (!g->fb_bufs[bus]) {
-                    set_err(err, errlen, "feedback bus buffer allocation failed");
-                    goto fail;
-                }
-                memset(g->fb_bufs[bus], 0, vs * sizeof(double));
-            }
-        }
-    }
 
     return g;
 
 fail:
-    /* free any delay buffers that were allocated before failure */
-    for (int i = 0; i < g->node_count; i++) {
-        if ((g->nodes[i].type == DSP_DELAY || g->nodes[i].type == DSP_DELAYF || g->nodes[i].type == DSP_DELAYC) && g->nodes[i].state.delay.buf)
-            DSP_FREE(g->nodes[i].state.delay.buf);
-    }
-    for (int i = 0; i < DSP_MAX_FB_BUSES; i++) {
-        if (g->fb_bufs[i])
-            DSP_FREE(g->fb_bufs[i]);
-    }
-    if (g->buffer_pool)
-        DSP_FREE(g->buffer_pool);
-    DSP_FREE(g);
+    dsp_graph_free(g);
     return NULL;
 }
 
@@ -1974,7 +2543,7 @@ void dsp_graph_free(dsp_graph* g)
     if (!g) return;
     /* free delay buffers */
     for (int i = 0; i < g->node_count; i++) {
-        if ((g->nodes[i].type == DSP_DELAY || g->nodes[i].type == DSP_DELAYF || g->nodes[i].type == DSP_DELAYC) && g->nodes[i].state.delay.buf)
+        if (node_has_delay_buf(g->nodes[i].type) && g->nodes[i].state.delay.buf)
             DSP_FREE(g->nodes[i].state.delay.buf);
     }
     /* free feedback bus buffers */
@@ -1985,6 +2554,80 @@ void dsp_graph_free(dsp_graph* g)
     if (g->buffer_pool)
         DSP_FREE(g->buffer_pool);
     DSP_FREE(g);
+}
+
+/* ---- runtime parameters ---- */
+
+static dsp_param* find_param(const dsp_graph* g, const char* name)
+{
+    for (int i = 0; i < g->param_count; i++)
+        if (strcmp(g->params[i].name, name) == 0)
+            return (dsp_param*)&g->params[i];
+    return NULL;
+}
+
+int dsp_graph_set_param(dsp_graph* g, const char* name, double value)
+{
+    if (!g || !name) return 0;
+    dsp_param* p = find_param(g, name);
+    if (!p) return 0;
+    atomic_store_explicit(&p->target, value, memory_order_relaxed);
+    return 1;
+}
+
+void dsp_graph_inherit_params(dsp_graph* dst, const dsp_graph* src)
+{
+    if (!dst || !src) return;
+    for (int i = 0; i < dst->param_count; i++) {
+        dsp_param* d = &dst->params[i];
+        dsp_param* s = find_param(src, d->name);
+        if (!s || s->deflt != d->deflt)
+            continue;
+        /* src->current belongs to the audio thread; start from the target */
+        double v = atomic_load_explicit(&s->target, memory_order_relaxed);
+        atomic_store_explicit(&d->target, v, memory_order_relaxed);
+        d->current = v;
+    }
+}
+
+/* ---- graph slot (message thread <-> audio thread hand-off) ---- */
+
+void dsp_slot_init(dsp_graph_slot* s)
+{
+    atomic_init(&s->live, NULL);
+    atomic_init(&s->epoch, 0u);
+}
+
+dsp_graph* dsp_slot_get(dsp_graph_slot* s)
+{
+    return atomic_load(&s->live);
+}
+
+void dsp_slot_replace(dsp_graph_slot* s, dsp_graph* g)
+{
+    dsp_graph* old = atomic_exchange(&s->live, g);
+    if (!old) return;
+    /* A block that loaded old started (odd epoch) before the exchange. If the
+     * epoch read here is odd, wait for it to change: that block has ended.
+     * Later blocks load the new graph. Waiting on "not busy" instead can
+     * starve when blocks run back to back. */
+    unsigned e = atomic_load(&s->epoch);
+    if (e & 1u)
+        while (atomic_load(&s->epoch) == e)
+            ;
+    dsp_graph_free(old);
+}
+
+int dsp_slot_process(dsp_graph_slot* s,
+                     double** ins, long numins,
+                     double** outs, long numouts, long n)
+{
+    atomic_fetch_add(&s->epoch, 1u);       /* odd: in a block */
+    dsp_graph* g = atomic_load(&s->live);
+    if (g)
+        dsp_graph_process(g, ins, numins, outs, numouts, n);
+    atomic_fetch_add(&s->epoch, 1u);       /* even: done */
+    return g != NULL;
 }
 
 /* ---- function table management ---- */
@@ -2000,6 +2643,11 @@ int dsp_func_define(dsp_func_table* ft, const char* name, const char* body,
                     char* err, int errlen)
 {
     if (!ft || !name || !body) return 0;
+
+    if (is_reserved(name)) {
+        set_err(err, errlen, "'%s' is reserved", name);
+        return 0;
+    }
 
     /* validate lengths */
     if (strlen(name) >= DSP_FUNC_NAME_LEN) {

@@ -26,6 +26,12 @@ def bipolar 2 * 1 -
 # bipolar [-1,1] to unipolar [0,1]
 def unipolar 1 + 0.5 *
 
+# linear range map: x inlo inhi outlo outhi scale
+def scale let | oh ol ih il x | x il - ih il - / oh ol - * ol +
+
+# Hermite smoothstep, 0 below e0, 1 above e1: x e0 e1 smoothstep
+def smoothstep let | e1 e0 x | x e0 - e1 e0 - / 0 1 clip let t t t * 3 2 t * - *
+
 
 # ------- conversions -------
 
@@ -95,6 +101,9 @@ def burst let | t | t 0.002 0.05 ar noise *
 
 
 # ------- effects -------
+
+# Karplus-Strong pluck: trigger freq pluck
+def pluck let | f t | t 0.002 decay noise * sr f / 0.995 0.3 comb
 
 # simple flanger: signal rate flange -> flanged signal
 # rate is LFO speed in Hz (try 0.2-2), uses sinusoidal delay modulation

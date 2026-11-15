@@ -21,7 +21,10 @@ endif()
 
 # Test executable
 add_executable(test_dsp_graph test_dsp_graph.c)
-target_link_libraries(test_dsp_graph PRIVATE dsp)
+find_package(Threads REQUIRED)
+target_link_libraries(test_dsp_graph PRIVATE dsp Threads::Threads)
+target_compile_definitions(test_dsp_graph PRIVATE
+    DSP_EXAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../examples")
 if(NOT MSVC)
     target_compile_options(test_dsp_graph PRIVATE
         -Wall -Wextra -Wpedantic -Wno-unused-parameter

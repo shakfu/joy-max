@@ -4,6 +4,30 @@
 
 ### Added
 
+- **Named params**: `<number> param <name>` declares a parameter; the `param <name> <value>` message sets it without recompiling, smoothed over 10 ms. The `params` message sends `param <name> <value>` per param out the info outlet, in the same form the inlet accepts. Runtime values survive a recompile when the default text is unchanged. The message is `param`, not `set`, because `set` is a Joy word and `joy~` passes unknown messages to Joy.
+
+- **Units**: `sr` pushes the sample rate; `ms` converts milliseconds to samples. Both fold at compile time.
+
+- **Sample-accurate feedback nodes**: `comb` (signal delay fb damp) and `allpass` (signal delay gain). `fbread`/`fbwrite` loops are delayed by one vector, which cannot tune a resonator; these keep the loop inside one node.
+
+- **Envelopes**: `adsr` (gate a d s r), `follow` (signal attack release).
+
+- **Generators**: `sawbl` and `pulsebl` (PolyBLEP band-limited), `syncphasor` (freq trig), `impulse` (freq), `brown`. `saw` and `pulse` remain naive; they are exact as LFOs and phase sources.
+
+- **Filters**: `peq`, `lowshelf`, `highshelf` (RBJ cookbook; signal freq Q gain_db), `ladder` (signal freq res).
+
+- **Math and stack**: `tan`, `atan`, `atan2`, `hypot`, `nip`, `tuck`, `dup2`. `dup2` is the Forth `2dup`; the tokenizer reads `2dup` as `2 dup`.
+
+- **Utilities**: `counter` (trig max).
+
+- **Prelude**: `scale`, `smoothstep`, `pluck` (Karplus-Strong via `comb`).
+
+- **`examples/drums.dsp`**: `clock` (bpm steps_per_beat), `euclid` (clock steps pulses rotate) and drum voices `kick`, `snare`, `hat`, `openhat`, `clap`, `tom`, `cowbell`, `rim`. All are `def`s over existing nodes. `euclid` uses `counter` and the Bresenham rule (`(i * pulses) mod steps < pulses`) rather than Bjorklund's algorithm, which needs no new node but can yield a rotation of the published pattern; `rotate` aligns it.
+
+- `DSP_MAX_FUNCTIONS` raised from 32 to 64, so `prelude.dsp` (29) and `drums.dsp` (12) load together.
+
+- `dsp_graph_slot` API in libdsp (`dsp_slot_init`, `dsp_slot_replace`, `dsp_slot_get`, `dsp_slot_process`) and `dsp_graph_set_param` / `dsp_graph_inherit_params`.
+
 - **Multi-name `let`** with `|` separator: `440 110 200 let | d m c |` binds three stack values at once. Single-name `let x` form unchanged.
 
 - **Comparison ops**: `gt`, `lt`, `gte`, `lte`, `eq`, `neq` -- binary ops outputting 1.0 or 0.0, enabling signal-rate conditional logic. Constant-foldable.
@@ -64,6 +88,35 @@
 
 ### Fixed
 
+- **Use-after-free on graph swap** (`dsp_graph~`, `joy~`): a new expression freed the old graph on the message thread while `perform64` could still be processing it. Both externals now hand graphs over through `dsp_graph_slot`. The audio thread increments an epoch counter before and after each block. The message thread frees a replaced graph once the epoch moves past the block in flight, so it waits at most one block. A plain busy flag starved the message thread when blocks ran back to back (15.8 ms worst case in the stress test, vs 0.04 ms with the epoch). A mutex `trylock` on the audio thread drops a block whenever the lock is contended.
+
+- **SVF with Q <= 0**: `k = 1/q` became inf or negative, so `svfhp` and `svfnotch` output NaN at Q = 0, and a negative Q diverged. Q is now floored at 0.01.
+
+- **Duplicate `fbwrite`**: two writers on one bus silently kept the last. This is now a compile error.
+
+### Changed (breaking)
+
+- **`let` is scoped to the function body.** A binding made inside a `def` used to leak to the caller and replace a same-named caller binding. It now ends with the body. Code that used a `def` to export a binding no longer compiles:
+
+  ```text
+  def mkosc 440 sinosc let osc
+  mkosc osc osc +            -- before: compiles; now: unknown token 'osc'
+  ```
+
+  Migrate by leaving the value on the stack: `def mkosc 440 sinosc`, then `mkosc let osc osc osc +`.
+
+- **Name lookup order** is now keywords, `let` bindings, `def`s, builtins. Before, builtins won, so `let sin` compiled but never resolved; now it shadows `sin`.
+
+- **Keywords are reserved.** `let`, `param`, `sr`, `ms`, the stack words, `inN`, `fbreadN` and `fbwriteN` cannot be bound with `let` or defined with `def`. Before, this compiled and the name was unreachable.
+
+- **`let` takes an identifier.** A single-name `let` must be followed by a name starting with a letter or `_`; `let +` is rejected.
+
+### Changed
+
+- **`pink`** uses Paul Kellet's refined filter instead of 3-row Voss-McCartney, which was only roughly -3 dB/octave.
+
+- Filter coefficients (`onepole`, `hp1`, `lag`, SVF family, RBJ EQs, `ladder`, `follow`) are recomputed only when their control input changes, instead of every sample.
+
 - **Pink noise instance isolation**: `pull_pink` used a `static long counter` shared across all instances. Counter moved to per-node state; RNG seed now varies per node index so multiple `pink` nodes produce independent output.
 
 - **Noise/dust instance isolation**: `noise` and `dust` nodes shared hardcoded RNG seeds across all instances. Seeds now vary per node index (same golden-ratio scramble as `pink`).
@@ -73,6 +126,14 @@
 - **Stale `joy_tilde.c` comment**: `joy_tilde_dsp_msg` comment block updated to reflect the full current token set.
 
 ### Tests
+
+- 38 new tests (113 -> 151): graph slot hand-off and swap stress (run clean under ASan and TSan), params, units, scoping and shadowing, every new node, noise colour ordering, SVF at Q <= 0, prelude `scale`/`smoothstep`/`pluck`, `example_files_compile`, which loads the shipped `prelude.dsp` and `drums.dsp` together and compiles every definition, Euclidean onset positions and rotation, and drum voice level and decay.
+
+### Docs
+
+- `help/dsp_graph~.new.maxhelp` and `help/joy~.new.maxhelp`: copies of the help patches with an added column covering the new tokens, params and the `params` message. The `joy~` copy also updates the token list in `[p reference]`. The originals are unchanged.
+
+- `patchers/dsp_cmds.txt` and `patchers/README.md`: entries 36-68 for the same examples, including drums.
 
 - 28 new unit tests (82 -> 110 total): multi-name let (6), comparisons (1), svfnotch (1), delayf (2), line/ar envelopes (2), pink independence (1), noise independence (1), dust independence (1), hp1 (1), svflp/svfhp/svfbp attenuation (3), delay multi-sample (1), sah rising-edge (1), latch zero-hold (1), func body/name overflow (2), comparison folding (1), delay boundary (3: one-sample, near-max clamping for both `delay` and `delayf`).
 

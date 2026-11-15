@@ -14,16 +14,20 @@
 #define DSP_GRAPH_H
 
 #include <stdint.h>
+#include <stdatomic.h>
 
 #define DSP_MAX_INPUTS      6
 #define DSP_MAX_NODES       256
 #define DSP_MAX_OUTPUTS     8
 #define DSP_MAX_FB_BUSES    4
 #define DSP_ERR_BUF         256
-#define DSP_MAX_FUNCTIONS   32
+#define DSP_MAX_FUNCTIONS   64
 #define DSP_FUNC_NAME_LEN   64
 #define DSP_FUNC_BODY_LEN   1024
 #define DSP_MAX_CALL_DEPTH  8
+#define DSP_MAX_PARAMS      32
+#define DSP_PARAM_NAME_LEN  32
+#define DSP_PARAM_SMOOTH_S  0.01    /* param smoothing time constant */
 
 /* ---- node types ---- */
 
@@ -68,6 +72,13 @@ typedef enum {
     DSP_A2DB,
     DSP_MTOF,
     DSP_FTOM,
+    DSP_TAN,
+    DSP_ATAN,
+    DSP_ATAN2,
+    DSP_HYPOT,
+    DSP_MS,
+    /* named runtime parameter */
+    DSP_PARAM,
     /* stateful generators */
     DSP_SINOSC,
     DSP_PHASOR,
@@ -77,10 +88,17 @@ typedef enum {
     DSP_TRI,
     DSP_SAW,
     DSP_PULSE,
+    DSP_SAWBL,
+    DSP_PULSEBL,
+    DSP_SYNCPHASOR,
+    DSP_IMPULSE,
+    DSP_BROWN,
     /* envelope */
     DSP_DECAY,
     DSP_LINE,
     DSP_AR,
+    DSP_ADSR,
+    DSP_FOLLOW,
     /* filters */
     DSP_ONEPOLE,
     DSP_HP1,
@@ -91,12 +109,19 @@ typedef enum {
     DSP_SVFBP,
     DSP_SVFNOTCH,
     DSP_BIQUAD,
+    DSP_PEQ,
+    DSP_LOWSHELF,
+    DSP_HIGHSHELF,
+    DSP_LADDER,
     /* delay + utilities */
     DSP_DELAY,
     DSP_DELAYF,
     DSP_DELAYC,
+    DSP_COMB,
+    DSP_ALLPASS,
     DSP_SAH,
     DSP_LATCH,
+    DSP_COUNTER,
     /* feedback */
     DSP_FBREAD,
     DSP_FBWRITE,
@@ -107,6 +132,15 @@ typedef enum {
 struct dsp_node;
 typedef void (*dsp_pull_fn)(struct dsp_node* node, long n);
 
+/* named runtime parameter: target is written by the message thread */
+typedef struct {
+    char            name[DSP_PARAM_NAME_LEN];
+    _Atomic double  target;
+    double          current;        /* smoothed value (audio thread only) */
+    double          deflt;          /* default from the expression text */
+    double          coeff;          /* one-pole smoothing coefficient */
+} dsp_param;
+
 typedef struct dsp_node {
     dsp_node_type   type;
     dsp_pull_fn     pull;
@@ -116,18 +150,35 @@ typedef struct dsp_node {
     int             visited;        /* per-block re-pull guard */
 
     union {
-        double      constant;       /* DSP_CONST */
+        double      constant;       /* DSP_CONST; DSP_MS stores sr/1000 */
         int         inlet_idx;      /* DSP_INPUT */
         struct {
             double  phase;
             double  inv_sr;
-        } osc;                      /* DSP_SINOSC, DSP_PHASOR, DSP_TRI, DSP_SAW, DSP_PULSE */
+        } osc;                      /* DSP_SINOSC, DSP_PHASOR, DSP_TRI, DSP_SAW, DSP_PULSE,
+                                       DSP_SAWBL, DSP_PULSEBL */
+        struct {
+            double  phase;
+            double  inv_sr;
+            double  prev_trig;
+        } sync;                     /* DSP_SYNCPHASOR */
+        struct {
+            double  phase;
+            double  inv_sr;
+            int     pending;        /* emit impulse on next sample */
+        } impulse;                  /* DSP_IMPULSE */
         uint64_t    rng_state;      /* DSP_NOISE */
         struct {
-            double  b0, b1, b2;
+            double  b[7];
             uint64_t rng;
-            long    counter;
-        } pink;                     /* DSP_PINK */
+        } pink;                     /* DSP_PINK (Kellet filter) */
+        struct {
+            double  y;
+            uint64_t rng;
+        } brown;                    /* DSP_BROWN */
+        struct {
+            dsp_param* p;
+        } param;                    /* DSP_PARAM */
         struct {
             double  threshold;
             uint64_t rng;
@@ -151,8 +202,23 @@ typedef struct dsp_node {
             int     stage;          /* 0=idle, 1=attack, 2=release */
         } ar;                       /* DSP_AR */
         struct {
+            double  env;
+            double  rel_step;       /* per-sample release decrement */
+            double  inv_sr;
+            int     stage;          /* 0=idle 1=attack 2=decay 3=sustain 4=release */
+            int     gate_on;
+        } adsr;                     /* DSP_ADSR */
+        struct {
+            double  env;
+            double  inv_sr;
+            double  last_atk, last_rel;
+            double  ca, cr;         /* cached attack/release coefficients */
+        } follow;                   /* DSP_FOLLOW */
+        struct {
             double  y1;
             double  inv_sr;
+            double  last_p;         /* cached cutoff or time */
+            double  coeff;
         } onepole;                  /* DSP_ONEPOLE, DSP_HP1, DSP_LAG */
         struct {
             double  y1;
@@ -162,15 +228,31 @@ typedef struct dsp_node {
             double  ic1eq;
             double  ic2eq;
             double  inv_sr;
+            double  last_fc, last_q;
+            double  k, a1, a2, a3;  /* cached coefficients */
         } svf;                      /* DSP_SVF{LP,HP,BP,NOTCH} */
         struct {
             double  w1, w2;
         } biquad;                   /* DSP_BIQUAD */
         struct {
+            double  w1, w2;
+            double  inv_sr;
+            double  last_fc, last_q, last_gain;
+            double  b0, b1, b2, a1, a2;  /* cached, normalized by a0 */
+        } eq;                       /* DSP_PEQ, DSP_LOWSHELF, DSP_HIGHSHELF */
+        struct {
+            double  s[4];
+            double  inv_sr;
+            double  last_fc;
+            double  g;
+        } ladder;                   /* DSP_LADDER */
+        struct {
             double* buf;
             long    buf_len;
             long    write_pos;
-        } delay;                    /* DSP_DELAY, DSP_DELAYF, DSP_DELAYC */
+            double  lp;             /* DSP_COMB damping state */
+        } delay;                    /* DSP_DELAY, DSP_DELAYF, DSP_DELAYC,
+                                       DSP_COMB, DSP_ALLPASS */
         struct {
             double  held;
             double  prev_trig;
@@ -178,6 +260,10 @@ typedef struct dsp_node {
         struct {
             double  held;
         } latch;                    /* DSP_LATCH */
+        struct {
+            double  count;          /* -1 before the first trigger */
+            double  prev_trig;
+        } counter;                  /* DSP_COUNTER */
         struct {
             int     bus_idx;
         } fb;                       /* DSP_FBREAD, DSP_FBWRITE */
@@ -197,7 +283,19 @@ typedef struct {
     double*     fb_bufs[DSP_MAX_FB_BUSES];   /* feedback bus buffers */
     dsp_node*   fb_writers[DSP_MAX_FB_BUSES]; /* fbwrite nodes (pulled explicitly) */
     int         fb_writer_count;
+    dsp_param   params[DSP_MAX_PARAMS];
+    int         param_count;
 } dsp_graph;
+
+/*
+ * Hand-off of a live graph between the message thread and the audio thread.
+ * The audio thread bumps epoch before and after each block (odd = in a block).
+ * The message thread frees a replaced graph once the block in flight ends.
+ */
+typedef struct {
+    _Atomic(dsp_graph*) live;
+    atomic_uint         epoch;
+} dsp_graph_slot;
 
 /* ---- compile-time function table ---- */
 
@@ -234,6 +332,27 @@ void dsp_graph_process(dsp_graph* g,
  * Free a compiled graph and all its buffers.
  */
 void dsp_graph_free(dsp_graph* g);
+
+/*
+ * Set a named parameter. Safe to call from the message thread while the
+ * graph is processing. Returns 1 if found, 0 otherwise.
+ */
+int dsp_graph_set_param(dsp_graph* g, const char* name, double value);
+
+/*
+ * Copy parameter values from src into same-named params of dst whose
+ * default is unchanged. Keeps runtime-set values across a recompile.
+ */
+void dsp_graph_inherit_params(dsp_graph* dst, const dsp_graph* src);
+
+/* Graph slot: dsp_slot_process runs on the audio thread, the rest on the
+ * message thread. dsp_slot_replace frees the previous graph. */
+void       dsp_slot_init(dsp_graph_slot* s);
+void       dsp_slot_replace(dsp_graph_slot* s, dsp_graph* g);
+dsp_graph* dsp_slot_get(dsp_graph_slot* s);
+int        dsp_slot_process(dsp_graph_slot* s,
+                            double** ins, long numins,
+                            double** outs, long numouts, long n);
 
 /*
  * Compile-time function table management.

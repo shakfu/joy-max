@@ -19,6 +19,8 @@
  *  Two modes:
  *    perform <expr>       -- tries DSP compile first, falls back to Joy eval
  *    dsp <expr>           -- compile RPN expression to native DSP graph (no fallback)
+ *    param <name> <value> -- set a named DSP graph param without recompiling
+ *    params               -- list params: "param <name> <value>" on info outlet
  *    stop                 -- silence (both modes)
  *
  *  Usage:
@@ -69,7 +71,7 @@ typedef struct _joy_tilde {
     long        phase;                         /* playback position */
 
     /* DSP graph mode: compiled expression graph for real-time processing */
-    dsp_graph*  graph;
+    dsp_graph_slot slot;
     dsp_func_table funcs;
 
     void*       info_outlet;
@@ -93,6 +95,8 @@ static void  joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* 
 static void  joy_tilde_dsp_msg(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv);
 static void  joy_tilde_bang(t_joy_tilde* x);
 static void  joy_tilde_stop(t_joy_tilde* x);
+static void  joy_tilde_param(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv);
+static void  joy_tilde_params(t_joy_tilde* x);
 static void  joy_tilde_clear(t_joy_tilde* x);
 static void  joy_tilde_status(t_joy_tilde* x);
 static void  joy_tilde_def(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv);
@@ -135,6 +139,8 @@ void ext_main(void* r)
     class_addmethod(c, (method)joy_tilde_dsp_msg,  "dsp",      A_GIMME, 0);
     class_addmethod(c, (method)joy_tilde_bang,      "bang",     0);
     class_addmethod(c, (method)joy_tilde_stop,      "stop",     0);
+    class_addmethod(c, (method)joy_tilde_param,     "param",    A_GIMME, 0);
+    class_addmethod(c, (method)joy_tilde_params,    "params",   0);
     class_addmethod(c, (method)joy_tilde_clear,     "clear",    0);
     class_addmethod(c, (method)joy_tilde_status,    "status",   0);
     class_addmethod(c, (method)joy_tilde_def,       "def",      A_GIMME, 0);
@@ -193,7 +199,7 @@ static void* joy_tilde_new(t_symbol* s, long argc, t_atom* argv)
             x->out_buf[b][ch] = NULL;
     }
 
-    x->graph = NULL;
+    dsp_slot_init(&x->slot);
     dsp_func_table_init(&x->funcs);
 
     joy_tilde_init_context(x);
@@ -208,14 +214,20 @@ static void* joy_tilde_new(t_symbol* s, long argc, t_atom* argv)
 static void joy_tilde_free(t_joy_tilde* x)
 {
     dsp_free((t_pxobject*)x);
-    if (x->graph)
-        dsp_graph_free(x->graph);
+    dsp_slot_replace(&x->slot, NULL);
     if (x->ctx)
         joy_destroy(x->ctx);
     for (int b = 0; b < 2; b++)
         for (int ch = 0; ch < JOY_TILDE_MAX_IO; ch++)
             if (x->out_buf[b][ch])
                 sysmem_freeptr(x->out_buf[b][ch]);
+}
+
+/* swap in a compiled graph, keeping runtime param values from the old one */
+static void joy_tilde_install(t_joy_tilde* x, dsp_graph* g)
+{
+    dsp_graph_inherit_params(g, dsp_slot_get(&x->slot));
+    dsp_slot_replace(&x->slot, g);
 }
 
 /* ---------- assist ---------- */
@@ -245,14 +257,13 @@ static void joy_tilde_dsp64(t_joy_tilde* x, t_object* dsp64, short* count,
     x->phase       = 0;
 
     /* recompile DSP graph if active (sample rate or vector size may have changed) */
-    if (x->graph && x->perform_code[0]) {
+    if (dsp_slot_get(&x->slot) && x->perform_code[0]) {
         char dsp_err[DSP_ERR_BUF];
         dsp_graph* new_graph = dsp_compile(x->perform_code, samplerate,
                                            maxvectorsize, &x->funcs,
                                            dsp_err, DSP_ERR_BUF);
         if (new_graph) {
-            dsp_graph_free(x->graph);
-            x->graph = new_graph;
+            joy_tilde_install(x, new_graph);
         } else {
             object_error((t_object*)x, "joy~: DSP recompile failed: %s", dsp_err);
         }
@@ -281,10 +292,8 @@ static void joy_tilde_perform64(t_joy_tilde* x, t_object* dsp64,
     (void)userparam;
 
     /* DSP graph mode: pull through compiled graph */
-    if (x->graph) {
-        dsp_graph_process(x->graph, ins, numins, outs, numouts, sampleframes);
+    if (dsp_slot_process(&x->slot, ins, numins, outs, numouts, sampleframes))
         return;
-    }
 
     (void)ins;
     (void)numins;
@@ -362,11 +371,8 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
                                            dsp_err, DSP_ERR_BUF);
         if (new_graph) {
             /* DSP compile succeeded -- use graph mode */
-            dsp_graph* old = x->graph;
-            x->graph = new_graph;
+            joy_tilde_install(x, new_graph);
             x->has_perform = 1;
-            if (old)
-                dsp_graph_free(old);
             if (x->verbose)
                 object_post((t_object*)x, "joy~: perform -> DSP graph (%d nodes)",
                             new_graph->node_count);
@@ -375,10 +381,7 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
         }
 
         /* DSP compile failed -- fall back to Joy eval (buffer mode) */
-        if (x->graph) {
-            dsp_graph_free(x->graph);
-            x->graph = NULL;
-        }
+        dsp_slot_replace(&x->slot, NULL);
 
         if (x->verbose)
             object_post((t_object*)x,
@@ -443,7 +446,7 @@ static void joy_tilde_bang(t_joy_tilde* x)
     }
 
     /* in DSP graph mode, bang is a no-op (graph is stateful/continuous) */
-    if (x->graph)
+    if (dsp_slot_get(&x->slot))
         return;
 
     joy_tilde_eval_perform(x, x->perform_code);
@@ -455,11 +458,14 @@ static void joy_tilde_bang(t_joy_tilde* x)
  * This is NOT Joy. It's a minimal postfix DSP language:
  *   numbers, in1..in8, arithmetic (+,-,*,/,pow,min,max,mod,clip,mix),
  *   comparisons (gt,lt,gte,lte,eq,neq),
- *   unary (neg,abs,sin,cos,tanh,exp,log,sqrt,wrap,fold,floor,ceil,round,sign,db2a,a2db,mtof,ftom),
- *   generators (sinosc,phasor,noise,pink,dust,tri,saw,pulse),
- *   envelopes (decay,line,ar), filters (onepole,hp1,lag,slew,svflp,svfhp,svfbp,svfnotch,biquad),
- *   delay (delay,delayf), utilities (sah,latch), stack (dup,swap,pop,over,rot),
- *   feedback (fbread1-4,fbwrite1-4), bindings (let), functions (def,undef,cleardef).
+ *   unary (neg,abs,sin,cos,tan,atan,tanh,exp,log,sqrt,wrap,fold,floor,ceil,round,sign,
+ *   db2a,a2db,mtof,ftom), binary (atan2,hypot),
+ *   generators (sinosc,phasor,syncphasor,impulse,noise,pink,brown,dust,tri,saw,pulse,sawbl,pulsebl),
+ *   envelopes (decay,line,ar,adsr,follow),
+ *   filters (onepole,hp1,lag,slew,svflp,svfhp,svfbp,svfnotch,biquad,peq,lowshelf,highshelf,ladder),
+ *   delay (delay,delayf,delayc,comb,allpass), utilities (sah,latch,counter),
+ *   stack (dup,swap,pop,over,rot,nip,tuck,dup2), feedback (fbread1-4,fbwrite1-4),
+ *   bindings (let), params (param), units (sr,ms), functions (def,undef,cleardef).
  *
  * The compiled graph runs in the audio thread with zero allocation.
  */
@@ -498,12 +504,8 @@ static void joy_tilde_dsp_msg(t_joy_tilde* x, t_symbol* s, long argc, t_atom* ar
         return;
     }
 
-    /* swap in the new graph */
-    dsp_graph* old = x->graph;
-    x->graph = new_graph;
+    joy_tilde_install(x, new_graph);
     x->has_perform = 1;
-    if (old)
-        dsp_graph_free(old);
 
     if (x->verbose)
         object_post((t_object*)x, "joy~: DSP graph compiled (%d nodes)",
@@ -512,15 +514,44 @@ static void joy_tilde_dsp_msg(t_joy_tilde* x, t_symbol* s, long argc, t_atom* ar
 
 static void joy_tilde_stop(t_joy_tilde* x)
 {
-    if (x->graph) {
-        dsp_graph_free(x->graph);
-        x->graph = NULL;
-    }
+    dsp_slot_replace(&x->slot, NULL);
     x->has_perform = 0;
     x->perform_code[0] = '\0';
     x->phase = 0;
     if (x->verbose)
         object_post((t_object*)x, "joy~: stopped (output silence)");
+}
+
+/* param <name> <value> -- set a named param on the live DSP graph */
+static void joy_tilde_param(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
+{
+    (void)s;
+    if (argc != 2 || atom_gettype(argv) != A_SYM ||
+        (atom_gettype(argv + 1) != A_FLOAT && atom_gettype(argv + 1) != A_LONG)) {
+        object_error((t_object*)x, "joy~: param expects <name> <value>");
+        return;
+    }
+    const char* name = atom_getsym(argv)->s_name;
+    if (!dsp_graph_set_param(dsp_slot_get(&x->slot), name, atom_getfloat(argv + 1)))
+        object_error((t_object*)x, "joy~: param '%s' not found", name);
+}
+
+/* params -- post each param and send "param <name> <value>" out the info outlet */
+static void joy_tilde_params(t_joy_tilde* x)
+{
+    dsp_graph* g = dsp_slot_get(&x->slot);
+    if (!g || g->param_count == 0) {
+        object_post((t_object*)x, "joy~: no params");
+        return;
+    }
+    for (int i = 0; i < g->param_count; i++) {
+        double v = atomic_load_explicit(&g->params[i].target, memory_order_relaxed);
+        object_post((t_object*)x, "joy~: param %s %g", g->params[i].name, v);
+        t_atom av[2];
+        atom_setsym(av, gensym(g->params[i].name));
+        atom_setfloat(av + 1, v);
+        outlet_anything(x->info_outlet, gensym("param"), 2, av);
+    }
 }
 
 static void joy_tilde_clear(t_joy_tilde* x)
@@ -538,7 +569,7 @@ static void joy_tilde_status(t_joy_tilde* x)
         "joy~ status: sr=%.0f vs=%ld in=%ld out=%ld buf=%ld mode=%s perform=%s",
         x->sample_rate, x->vector_size, x->num_inputs, x->num_outputs,
         x->out_len[buf_idx],
-        x->graph ? "dsp-graph" : "buffer",
+        dsp_slot_get(&x->slot) ? "dsp-graph" : "buffer",
         x->has_perform ? "active" : "(none)");
 
     if (x->ctx) {

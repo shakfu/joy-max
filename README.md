@@ -34,16 +34,37 @@ Stack-based RPN (reverse Polish notation). Values are pushed onto a stack; opera
 |----------|--------|
 | Math | `+` `-` `*` `/` `pow` `min` `max` `mod` `clip` `mix`/`lerp` |
 | Comparison | `gt` `lt` `gte` `lte` `eq` `neq` (output 1.0 or 0.0) |
-| Unary | `neg` `abs` `sin` `cos` `tanh` `exp` `log` `sqrt` `wrap` `fold` `floor` `ceil` `round` `sign` `db2a` `a2db` `mtof` `ftom` |
-| Generators | `sinosc` `phasor` `noise` `pink` `dust` `tri` `saw` `pulse` |
-| Envelope | `decay` `line` `ar` |
-| Filters | `onepole` `hp1` `lag` `slew` `svflp` `svfhp` `svfbp` `svfnotch` `biquad` |
-| Delay | `delay` `delayf` (fractional, linear interpolation) |
-| Utilities | `sah` `latch` |
-| Stack | `dup` `swap` `pop`/`drop` `over` `rot` |
+| Unary | `neg` `abs` `sin` `cos` `tan` `atan` `tanh` `exp` `log` `sqrt` `wrap` `fold` `floor` `ceil` `round` `sign` `db2a` `a2db` `mtof` `ftom` |
+| Binary | `atan2` (y x) `hypot` |
+| Generators | `sinosc` `phasor` `syncphasor` `impulse` `noise` `pink` `brown` `dust` `tri` `saw` `pulse` `sawbl` `pulsebl` |
+| Envelope | `decay` `line` `ar` `adsr` `follow` |
+| Filters | `onepole` `hp1` `lag` `slew` `svflp` `svfhp` `svfbp` `svfnotch` `biquad` `peq` `lowshelf` `highshelf` `ladder` |
+| Delay | `delay` `delayf` `delayc` `comb` `allpass` |
+| Utilities | `sah` `latch` `counter` |
+| Stack | `dup` `swap` `pop`/`drop` `over` `rot` `nip` `tuck` `dup2` |
 | Feedback | `fbread1`-`fbread4` `fbwrite1`-`fbwrite4` |
 | Bindings | `let <name>` or `let &#124; n1 n2 ... &#124;` |
+| Params | `<number> param <name>` |
+| Units | `sr` (sample rate) `ms` (milliseconds -> samples) |
 | Inputs | `in1`..`in8` |
+
+Signatures for the newer nodes (inputs in stack order):
+
+| Token | Inputs | Notes |
+|-------|--------|-------|
+| `sawbl` | freq | PolyBLEP band-limited saw. `saw` stays naive for LFO and phase use. |
+| `pulsebl` | freq duty | PolyBLEP band-limited pulse |
+| `syncphasor` | freq trig | phasor reset to 0 on the trigger's rising edge |
+| `impulse` | freq | 1.0 on the first sample of each period |
+| `adsr` | gate attack decay sustain release | times in seconds, each the duration of its segment. Re-attacks from the current level. |
+| `follow` | signal attack release | peak envelope follower, times in seconds |
+| `peq` `lowshelf` `highshelf` | signal freq Q gain_db | RBJ cookbook biquads |
+| `ladder` | signal freq res | 4-pole lowpass, tanh-saturated input; `res` near 1 self-oscillates |
+| `comb` | signal delay fb damp | feedback comb, one-pole damping in the loop, delay in samples |
+| `allpass` | signal delay gain | Schroeder allpass, delay in samples |
+| `counter` | trig max | counts rising edges from 0, wraps at `max` (`max` < 1: no wrap) |
+
+`comb` and `allpass` keep feedback inside the node, so the loop delay is exact to the sample. `fbread`/`fbwrite` loops are delayed by one signal vector. Feedback and allpass gains are clamped to +-0.999.
 
 ### Let Bindings
 
@@ -55,6 +76,32 @@ Bind stack values to names for reuse:
 ```
 
 Multi-name `let` binds left-to-right from top of stack: in `let | a b c |`, `a` gets the top value, `b` the next, `c` the third.
+
+Bindings shadow functions and builtins. A binding made inside a function body ends when the body ends, so functions can name their arguments with `let` without affecting the caller. Keywords (`let`, `param`, `sr`, `ms`, the stack words, `inN`, `fbreadN`, `fbwriteN`) cannot be rebound or redefined.
+
+### Params
+
+`<number> param <name>` declares a named parameter. It pushes the param and binds `<name>`. Change it at runtime without recompiling:
+
+```text
+440 param freq sinosc 0.3 param amp *
+param freq 220            -- message to dsp_graph~ or joy~
+params                    -- list params: "param <name> <value>" on the info outlet
+```
+
+- Values change smoothly (10 ms one-pole), so there is no zipper noise.
+
+- A recompile keeps a param's runtime value if its default text is unchanged. Editing the default resets it.
+
+- Declaring the same name twice with the same default reuses one param.
+
+### Units
+
+```text
+sr                         -- sample rate
+250 ms delay               -- 250 ms delay at any sample rate
+sr 220 / delayf            -- one period of 220 Hz, in samples
+```
 
 ### Functions
 
@@ -97,6 +144,29 @@ def softclip tanh
 
 Files are resolved through the Max search path.
 
+### Drums and Euclidean Sequencing
+
+`examples/drums.dsp` defines a step clock, a Euclidean sequencer and eight drum voices. Load it with `load drums.dsp`, alongside `prelude.dsp` if you want both.
+
+```text
+120 4 clock let c                      -- 16th-note impulses at 120 BPM
+c 16 4 0 euclid kick                   -- E(4,16): four on the floor
+c 16 2 4 euclid snare +                -- E(2,16) rotated 4: beats 2 and 4
+c 16 11 0 euclid hat 0.5 * +           -- E(11,16) hats
+0.5 *
+```
+
+| Definition | Stack | Notes |
+|------------|-------|-------|
+| `clock` | bpm steps_per_beat | one impulse per step |
+| `euclid` | clock steps pulses rotate | trigger on onset steps; `rotate` (0..steps) shifts the pattern later |
+| `kick` `snare` `hat` `openhat` `clap` `cowbell` `rim` | trigger | audio, peak below 1.0 |
+| `tom` | trigger freq | pitched tom |
+
+`euclid` marks step i as an onset when `(i * pulses) mod steps < pulses`. Step 0 is an onset at rotation 0, so the result can be a rotation of the published form: `8 5 0 euclid` is `x.x.xx.x`, and `8 5 6 euclid` gives the cinquillo `x.xx.xx.`. Voices that share a clock with different `steps` give polymeters.
+
+Drum voices expect single-sample triggers, as `clock` and `euclid` produce. The four-voice beat above uses 146 of the 256-node limit per expression.
+
 ### Multi-output
 
 N values left on the stack produce N output channels (max 8):
@@ -122,7 +192,7 @@ in1 dup 0 lt 0 swap mix   -- half-wave rectifier (zero out negatives)
 1 0.01 0.1 ar              -- triggered attack/release (10ms atk, 100ms rel)
 ```
 
-`line` ramps from 0 to 1 and stays. `ar` ramps up then back down to 0. All trigger on rising edge of the first input. Compose with `*` for amplitude shaping.
+`line` ramps from 0 to 1 and stays. `ar` ramps up then back down to 0. Both trigger on the rising edge of the first input. `adsr` is gated: it holds the sustain level while the gate is above 0. Compose with `*` for amplitude shaping.
 
 ### Delay
 
@@ -131,7 +201,11 @@ in1 4410 delay             -- integer sample delay (100ms at 44.1kHz)
 in1 44.5 delayf            -- fractional delay with linear interpolation
 ```
 
-Both support up to ~4 seconds of delay. `delayf` enables chorus, flanger, and Karplus-Strong effects.
+All delays support up to ~4 seconds. Karplus-Strong with `comb`:
+
+```text
+1 impulse 0.002 decay noise *  sr 220 /  0.995 0.3 comb
+```
 
 ### Constant Folding
 
