@@ -30,8 +30,8 @@ setup: update-submodules link
 
 update-submodules:
 	$(call section,"updating git submodules")
-	@git -c protocol.file.allow=always submodule init && \
-		git -c protocol.file.allow=always submodule update
+	@git submodule init && \
+		git submodule update
 
 link:
 	$(call section,"symlink to Max 'Packages' Directories")

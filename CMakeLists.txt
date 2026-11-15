@@ -80,7 +80,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/source/projects/joy_core)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/source/projects/libdsp)
 
 # Generate a project for every folder in the "source/category" folder
-# Exclude "joy" (submodule), "joy_core", and "libdsp" (built above) from auto-discovery
+# Exclude "joy" (vendored), "joy_core", and "libdsp" (built above) from auto-discovery
 SUBDIRLIST(CATEGORY_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/source)
 foreach (cat_dir ${CATEGORY_DIRS})
   SUBDIRLIST(PROJECT_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/source/${cat_dir})
