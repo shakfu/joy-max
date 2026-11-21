@@ -18,6 +18,7 @@
  *
  *  Two modes:
  *    perform <expr>       -- tries DSP compile first, falls back to Joy eval
+ *    code <text>          -- editor block: def lines define, other lines run as perform
  *    dsp <expr>           -- compile RPN expression to native DSP graph (no fallback)
  *    param <name> <value> -- set a named DSP graph param without recompiling
  *    param <name> default -- restore one param to its default
@@ -109,6 +110,8 @@ static void  joy_tilde_resetparams(t_joy_tilde* x);
 static void  joy_tilde_clear(t_joy_tilde* x);
 static void  joy_tilde_status(t_joy_tilde* x);
 static void  joy_tilde_def(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv);
+static void  joy_tilde_code(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv);
+static void  joy_tilde_perform_text(t_joy_tilde* x, const char* text);
 static void  joy_tilde_undef(t_joy_tilde* x, t_symbol* s);
 static void  joy_tilde_cleardef(t_joy_tilde* x);
 static void  joy_tilde_load(t_joy_tilde* x, t_symbol* s);
@@ -157,6 +160,7 @@ void ext_main(void* r)
     class_addmethod(c, (method)joy_tilde_clear,     "clear",    0);
     class_addmethod(c, (method)joy_tilde_status,    "status",   0);
     class_addmethod(c, (method)joy_tilde_def,       "def",      A_GIMME, 0);
+    class_addmethod(c, (method)joy_tilde_code,      "code",     A_GIMME, 0);
     class_addmethod(c, (method)joy_tilde_undef,     "undef",    A_SYM, 0);
     class_addmethod(c, (method)joy_tilde_cleardef,  "cleardef", 0);
     class_addmethod(c, (method)joy_tilde_load,      "load",     A_SYM, 0);
@@ -382,34 +386,7 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
             return;
         }
 
-        /* save for bang re-evaluation */
-        strncpy(x->perform_code, text, JOY_TILDE_CODE_BUF - 1);
-        x->perform_code[JOY_TILDE_CODE_BUF - 1] = '\0';
-
-        /* try DSP compile first */
-        char dsp_err[DSP_ERR_BUF];
-        dsp_graph* new_graph = dsp_compile(text, x->sample_rate,
-                                           x->vector_size, &x->funcs,
-                                           dsp_err, DSP_ERR_BUF);
-        if (new_graph) {
-            /* DSP compile succeeded -- use graph mode */
-            joy_tilde_install(x, new_graph);
-            atomic_store(&x->has_perform, 1);
-            if (x->verbose)
-                object_post((t_object*)x, "perform -> DSP graph (%d nodes)",
-                            new_graph->node_count);
-            sysmem_freeptr(text);
-            return;
-        }
-
-        /* DSP compile failed -- fall back to Joy eval (buffer mode) */
-        dsp_slot_replace(&x->slot, NULL);
-
-        if (x->verbose)
-            object_post((t_object*)x,
-                "perform -> Joy fallback (DSP: %s)", dsp_err);
-
-        joy_tilde_eval_perform(x, text);
+        joy_tilde_perform_text(x, text);
         sysmem_freeptr(text);
         return;
     }
@@ -631,6 +608,68 @@ static void joy_tilde_status(t_joy_tilde* x)
 }
 
 /* ---------- function definition messages ---------- */
+
+/* perform: DSP compile first, else Joy eval into the sample buffer. */
+static void joy_tilde_perform_text(t_joy_tilde* x, const char* text)
+{
+    /* save for bang re-evaluation */
+    strncpy(x->perform_code, text, JOY_TILDE_CODE_BUF - 1);
+    x->perform_code[JOY_TILDE_CODE_BUF - 1] = '\0';
+
+    char dsp_err[DSP_ERR_BUF];
+    dsp_graph* new_graph = dsp_compile(text, x->sample_rate,
+                                       x->vector_size, &x->funcs,
+                                       dsp_err, DSP_ERR_BUF);
+    if (new_graph) {
+        joy_tilde_install(x, new_graph);
+        atomic_store(&x->has_perform, 1);
+        if (x->verbose)
+            object_post((t_object*)x, "perform -> DSP graph (%d nodes)",
+                        new_graph->node_count);
+        return;
+    }
+
+    /* DSP compile failed -- fall back to Joy eval (buffer mode) */
+    dsp_slot_replace(&x->slot, NULL);
+    if (x->verbose)
+        object_post((t_object*)x, "perform -> Joy fallback (DSP: %s)", dsp_err);
+    joy_tilde_eval_perform(x, text);
+}
+
+/* An editor block: def lines define DSP functions, the other lines run as perform. */
+static void joy_tilde_code(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
+{
+    (void)s;
+    if (!x->ctx) {
+        object_error((t_object*)x, "no interpreter context");
+        return;
+    }
+    char* owned = NULL;
+    const char* text;
+    if (argc == 1 && atom_gettype(argv) == A_SYM) {
+        text = atom_getsym(argv)->s_name;
+    } else {
+        long textsize = 0;
+        if (joy_tilde_gettext(argc, argv, &textsize, &owned) != MAX_ERR_NONE || !owned) {
+            object_error((t_object*)x, "code: failed to convert message to text");
+            if (owned) sysmem_freeptr(owned);
+            return;
+        }
+        text = owned;
+    }
+
+    char expr[JOY_TILDE_CODE_BUF], err[JOY_TILDE_ERR_BUF];
+    int n = dsp_code_split(&x->funcs, text, expr, JOY_TILDE_CODE_BUF, err, JOY_TILDE_ERR_BUF);
+    if (owned) sysmem_freeptr(owned);
+    if (n < 0) {
+        object_error((t_object*)x, "code: %s", err);
+        return;
+    }
+    if (n > 0 && x->verbose)
+        object_post((t_object*)x, "defined %d function(s)", n);
+    if (expr[0])
+        joy_tilde_perform_text(x, expr);
+}
 
 static void joy_tilde_def(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
 {

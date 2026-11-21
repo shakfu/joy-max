@@ -20,6 +20,9 @@
 #include "globals.h"
 #undef error
 
+/* The define above also renames Env's `error` member. */
+#define JM_ENV_ERROR(env) ((env)->joy_internal_error)
+
 /* JoyContext definition (mirrors src/joy.c) so we can access env */
 struct JoyContext {
     Env env;
@@ -97,6 +100,91 @@ static inline JoyResult joy_eval_string_keep(JoyContext* ctx, const char* source
 
     ctx->last_result = JOY_OK;
     return JOY_OK;
+}
+
+/*
+ * joy_eval_block_keep -- every statement of `source`, results kept on the stack.
+ *
+ * joy_eval_string_keep stops at the first '.' and leaves the rest of the
+ * source in the pushback, where the next eval reads it first. This reads to
+ * the end of the source, as joy_eval_string does, and drops what is unread
+ * after an error. Text after the last '.' runs as if a '.' followed it.
+ * Returns the first runtime error, or the last syntax error, or JOY_OK.
+ */
+static inline JoyResult joy_eval_block_keep(JoyContext* ctx, const char* source)
+{
+    if (!ctx || !source)
+        return JOY_ERROR_RUNTIME;
+
+    pEnv env = &ctx->env;
+    EnvScanner* scan = &env->scanner;
+    const unsigned char outer_mode = scan->endmode;
+    const Operator outer_sym = scan->sym;
+    const int outer_level = scan->endlevel;
+    const int outer_push = scan->endpush;
+    const int outer_code = JM_ENV_ERROR(env).code;
+    jmp_buf outer_jmp;
+    memcpy(outer_jmp, env->error_jmp, sizeof(jmp_buf));
+
+    if (!scan->srcfile)
+        inilinebuffer(env);
+    const int base = vec_size(env->pushback);
+    /* read order: source, "\n.\n" */
+    vec_push(env->pushback, '\n');
+    vec_push(env->pushback, '.');
+    vec_push(env->pushback, '\n');
+    for (size_t i = strlen(source); i > 0; i--)
+        vec_push(env->pushback, source[i - 1]);
+
+    scan->endmode = EVAL_STRING;
+    scan->endlevel = scan->ilevel;
+    scan->endpush = base;
+    scan->sym = '.';
+    JM_ENV_ERROR(env).code = JOY_OK;
+
+    JoyResult result;
+    int err = setjmp(env->error_jmp);
+    if (!err) {
+        int ch = getch(env);
+        for (;;) {
+            ch = getsym(env, ch);
+            if (scan->sym == '.')
+                continue; /* empty statement */
+            if (scan->sym == LIBRA || scan->sym == HIDE || scan->sym == MODULE_ ||
+                scan->sym == PRIVATE || scan->sym == PUBLIC || scan->sym == CONST_) {
+                ch = compound_def(env, ch);
+            } else {
+                ch = readterm(env, ch);
+                if (env->stck && nodetype(env->stck) == LIST_) {
+                    Index prog = nodevalue(env->stck).lis;
+                    env->stck = nextnode1(env->stck);
+                    exec_term(env, prog);
+                }
+            }
+        }
+    }
+    switch (err) {
+    case ABORT_EOI:
+        result = (JoyResult)JM_ENV_ERROR(env).code;
+        break;
+    case ABORT_QUIT:
+        result = JOY_ERROR_QUIT;
+        break;
+    default:
+        result = JM_ENV_ERROR(env).code ? (JoyResult)JM_ENV_ERROR(env).code : JOY_ERROR_ABORT;
+        break;
+    }
+
+    if (vec_size(env->pushback) > base)
+        vec_setsize(env->pushback, base);
+    scan->endmode = outer_mode;
+    scan->sym = outer_sym;
+    scan->endlevel = outer_level;
+    scan->endpush = outer_push;
+    memcpy(env->error_jmp, outer_jmp, sizeof(jmp_buf));
+    JM_ENV_ERROR(env).code = outer_code;
+    ctx->last_result = result;
+    return result;
 }
 
 #endif /* JOY_MAX_BRIDGE_H */

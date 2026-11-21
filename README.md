@@ -34,6 +34,23 @@ Standalone compiled DSP graph external (no Joy dependency). Any message is compi
 in1 2000 0.707 svflp     -- SVF lowpass filter on input signal
 ```
 
+### joy_code
+
+In-patch editor with tree-sitter highlighting, for `joy`, `joy~` and `dsp_graph~`. `@dialect` picks the grammar: `joy` (statements end with `.`) or `dsp` (the RPN language below, one `def` per line). Each evaluation sends `code <text>` with newlines and comments intact.
+
+| Keys | Sends |
+|------|-------|
+| Shift-Return | the line |
+| Cmd-Return | Joy: the items up to the next top-level `.`, so a `DEFINE` block goes whole. DSP: the `def` line, or the paragraph of expression lines |
+| Cmd-Shift-Return | the document |
+
+A selection always wins. The status bar shows the stack signature of the builtin at the caret, else the parse error on its line. Tab completes document names and builtins. The Joy builtins come from the interpreter's primitive table and the DSP builtins from libdsp, so new primitives appear without editing the editor. See `help/joy_code.maxhelp`.
+
+The `code` message:
+
+- `joy`: runs every statement, results kept on the stack. Text after the last `.` runs as if a `.` followed it.
+- `dsp_graph~`, `joy~`: `#` starts a comment anywhere on a line. `def` lines define; the other lines join into one expression, compiled as a message would be (`joy~`: as `perform`). Definitions apply only if every line succeeds.
+
 ## DSP Expression Language
 
 Stack-based RPN (reverse Polish notation). Values are pushed onto a stack; operators consume inputs and push results.

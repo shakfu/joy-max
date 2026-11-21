@@ -398,4 +398,22 @@ void dsp_func_clear(dsp_func_table* ft);
 int  dsp_func_load_text(dsp_func_table* ft, const char* text,
                         char* err, int errlen);
 
+/*
+ * Split an editor block (the `code` message). '#' comments run to the end
+ * of any line. Lines starting with "def" are definitions, as in
+ * dsp_func_load_text; the other non-blank lines join, space-separated, into
+ * expr (empty when there are none). Definitions apply only when every line
+ * succeeds. Returns the number of definitions, or -1 (message in err).
+ */
+int  dsp_code_split(dsp_func_table* ft, const char* text,
+                    char* expr, int exprlen, char* err, int errlen);
+
+/*
+ * The i-th compiler builtin, i from 0; NULL past the end. Covers ops and
+ * their aliases, stateful nodes, keywords, stack words, in1..in8 and the
+ * feedback taps. *n_inputs (optional) is the stack input count, -1 when
+ * the word has none fixed.
+ */
+const char* dsp_builtin_name(int i, int* n_inputs);
+
 #endif /* DSP_GRAPH_H */

@@ -2859,6 +2859,80 @@ void dsp_func_clear(dsp_func_table* ft)
     ft->param_count = 0;
 }
 
+/* One "def ..." line, s at its first non-blank byte. Returns 1, or 0 with err set. */
+static int load_def_line(dsp_func_table* ft, const char* s, const char* line_end,
+                         int lineno, char* err, int errlen)
+{
+    /* expect "def <name> <body...>" */
+    if (line_end - s < 3 || strncmp(s, "def", 3) != 0 ||
+        (line_end - s > 3 && !isspace((unsigned char)s[3]))) {
+        set_err(err, errlen, "line %d: expected 'def', got '%.*s'",
+                lineno, (int)(line_end - s > 20 ? 20 : line_end - s), s);
+        return 0;
+    }
+
+    s += 3;
+    while (s < line_end && isspace((unsigned char)*s))
+        s++;
+
+    /* extract name */
+    const char* name_start = s;
+    while (s < line_end && !isspace((unsigned char)*s))
+        s++;
+
+    if (s == name_start) {
+        set_err(err, errlen, "line %d: missing function name after 'def'", lineno);
+        return 0;
+    }
+
+    /* null-terminate name into a local buffer */
+    int name_len = (int)(s - name_start);
+    if (name_len >= DSP_FUNC_NAME_LEN) {
+        set_err(err, errlen, "line %d: function name too long", lineno);
+        return 0;
+    }
+    char name[DSP_FUNC_NAME_LEN];
+    memcpy(name, name_start, name_len);
+    name[name_len] = '\0';
+
+    /* skip whitespace to body */
+    while (s < line_end && isspace((unsigned char)*s))
+        s++;
+
+    if (s >= line_end) {
+        set_err(err, errlen, "line %d: missing body for 'def %s'", lineno, name);
+        return 0;
+    }
+
+    /* body is the rest of the line (trim trailing whitespace) */
+    const char* body_start = s;
+    const char* body_end = line_end;
+    while (body_end > body_start && isspace((unsigned char)*(body_end - 1)))
+        body_end--;
+
+    int body_len = (int)(body_end - body_start);
+    if (body_len >= DSP_FUNC_BODY_LEN) {
+        set_err(err, errlen, "line %d: function body too long", lineno);
+        return 0;
+    }
+    char body[DSP_FUNC_BODY_LEN];
+    memcpy(body, body_start, body_len);
+    body[body_len] = '\0';
+
+    return dsp_func_define(ft, name, body, err, errlen) ? 1 : 0;
+}
+
+/* Next line of *p: [*start, *end) without its terminator; advances *p. */
+static void next_line(const char** p, const char** start, const char** end)
+{
+    *start = *p;
+    while (**p && **p != '\n' && **p != '\r')
+        (*p)++;
+    *end = *p;
+    if (**p == '\r') (*p)++;
+    if (**p == '\n') (*p)++;
+}
+
 int dsp_func_load_text(dsp_func_table* ft, const char* text,
                        char* err, int errlen)
 {
@@ -2869,22 +2943,12 @@ int dsp_func_load_text(dsp_func_table* ft, const char* text,
     const char* p = text;
 
     while (*p) {
-        /* extract one line */
-        const char* line_start = p;
-        while (*p && *p != '\n' && *p != '\r')
-            p++;
-
-        int line_len = (int)(p - line_start);
-
-        /* advance past line ending */
-        if (*p == '\r') p++;
-        if (*p == '\n') p++;
-
+        const char *line_start, *line_end;
+        next_line(&p, &line_start, &line_end);
         lineno++;
 
         /* skip leading whitespace */
         const char* s = line_start;
-        const char* line_end = line_start + line_len;
         while (s < line_end && isspace((unsigned char)*s))
             s++;
 
@@ -2892,67 +2956,107 @@ int dsp_func_load_text(dsp_func_table* ft, const char* text,
         if (s >= line_end || *s == '#')
             continue;
 
-        /* expect "def <name> <body...>" */
-        if (line_end - s < 4 || strncmp(s, "def ", 4) != 0) {
-            set_err(err, errlen, "line %d: expected 'def', got '%.*s'",
-                    lineno, (int)(line_end - s > 20 ? 20 : line_end - s), s);
+        if (!load_def_line(ft, s, line_end, lineno, err, errlen))
             return -1;
-        }
-
-        /* skip "def " */
-        s += 4;
-        while (s < line_end && isspace((unsigned char)*s))
-            s++;
-
-        /* extract name */
-        const char* name_start = s;
-        while (s < line_end && !isspace((unsigned char)*s))
-            s++;
-
-        if (s == name_start) {
-            set_err(err, errlen, "line %d: missing function name after 'def'", lineno);
-            return -1;
-        }
-
-        /* null-terminate name into a local buffer */
-        int name_len = (int)(s - name_start);
-        if (name_len >= DSP_FUNC_NAME_LEN) {
-            set_err(err, errlen, "line %d: function name too long", lineno);
-            return -1;
-        }
-        char name[DSP_FUNC_NAME_LEN];
-        memcpy(name, name_start, name_len);
-        name[name_len] = '\0';
-
-        /* skip whitespace to body */
-        while (s < line_end && isspace((unsigned char)*s))
-            s++;
-
-        if (s >= line_end) {
-            set_err(err, errlen, "line %d: missing body for 'def %s'", lineno, name);
-            return -1;
-        }
-
-        /* body is the rest of the line (trim trailing whitespace) */
-        const char* body_start = s;
-        const char* body_end = line_end;
-        while (body_end > body_start && isspace((unsigned char)*(body_end - 1)))
-            body_end--;
-
-        int body_len = (int)(body_end - body_start);
-        if (body_len >= DSP_FUNC_BODY_LEN) {
-            set_err(err, errlen, "line %d: function body too long", lineno);
-            return -1;
-        }
-        char body[DSP_FUNC_BODY_LEN];
-        memcpy(body, body_start, body_len);
-        body[body_len] = '\0';
-
-        if (!dsp_func_define(ft, name, body, err, errlen))
-            return -1;
-
         count++;
     }
 
     return count;
+}
+
+int dsp_code_split(dsp_func_table* ft, const char* text,
+                   char* expr, int exprlen, char* err, int errlen)
+{
+    if (!ft || !text || !expr || exprlen < 1) return -1;
+    expr[0] = '\0';
+
+    /* defs go to a copy, so a bad line leaves ft as it was */
+    dsp_func_table* tmp = (dsp_func_table*)DSP_ALLOC(sizeof(dsp_func_table));
+    if (!tmp) {
+        set_err(err, errlen, "out of memory");
+        return -1;
+    }
+    *tmp = *ft;
+
+    int count = 0, lineno = 0, len = 0;
+    const char* p = text;
+    while (*p) {
+        const char *s, *line_end;
+        next_line(&p, &s, &line_end);
+        lineno++;
+
+        const char* hash = memchr(s, '#', (size_t)(line_end - s));
+        if (hash)
+            line_end = hash;
+        while (s < line_end && isspace((unsigned char)*s))
+            s++;
+        while (line_end > s && isspace((unsigned char)*(line_end - 1)))
+            line_end--;
+        if (s >= line_end)
+            continue;
+
+        if (line_end - s >= 3 && strncmp(s, "def", 3) == 0 &&
+            (line_end - s == 3 || isspace((unsigned char)s[3]))) {
+            if (!load_def_line(tmp, s, line_end, lineno, err, errlen)) {
+                DSP_FREE(tmp);
+                expr[0] = '\0';
+                return -1;
+            }
+            count++;
+            continue;
+        }
+
+        int n = (int)(line_end - s);
+        if (len + (len ? 1 : 0) + n >= exprlen) {
+            set_err(err, errlen, "line %d: expression too long", lineno);
+            DSP_FREE(tmp);
+            expr[0] = '\0';
+            return -1;
+        }
+        if (len)
+            expr[len++] = ' ';
+        memcpy(expr + len, s, (size_t)n);
+        len += n;
+        expr[len] = '\0';
+    }
+
+    *ft = *tmp;
+    DSP_FREE(tmp);
+    return count;
+}
+
+/* ---- vocabulary ---- */
+
+const char* dsp_builtin_name(int i, int* n_inputs)
+{
+    static const char* const extra[] = {
+        "let", "param", "sr", "ms",
+        "dup", "swap", "pop", "drop", "over", "rot", "nip", "tuck", "dup2",
+        "in1", "in2", "in3", "in4", "in5", "in6", "in7", "in8",
+        "fbread1", "fbread2", "fbread3", "fbread4",
+        "fbwrite1", "fbwrite2", "fbwrite3", "fbwrite4",
+    };
+    const int n_extra = (int)(sizeof(extra) / sizeof(extra[0]));
+    if (n_inputs) *n_inputs = -1;
+    if (i < 0) return NULL;
+    for (size_t k = 0; k < DSP_OP_TABLE_LEN; k++) {
+        if (i == 0) {
+            if (n_inputs) *n_inputs = dsp_op_table[k].n_inputs;
+            return dsp_op_table[k].name;
+        }
+        i--;
+        if (dsp_op_table[k].alias) {
+            if (i == 0) {
+                if (n_inputs) *n_inputs = dsp_op_table[k].n_inputs;
+                return dsp_op_table[k].alias;
+            }
+            i--;
+        }
+    }
+    if (i < (int)DSP_STATEFUL_TABLE_LEN) {
+        if (n_inputs) *n_inputs = dsp_stateful_table[i].n_inputs;
+        return dsp_stateful_table[i].name;
+    }
+    i -= (int)DSP_STATEFUL_TABLE_LEN;
+    return i < n_extra ? extra[i] : NULL;
 }

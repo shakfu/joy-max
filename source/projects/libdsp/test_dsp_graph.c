@@ -3216,6 +3216,106 @@ TEST(drum_beat_compiles) {
 }
 #endif
 
+
+/* ---- editor blocks (dsp_code_split) ---- */
+
+TEST(code_split_defs_and_expr) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    const char* text =
+        "# header\n"
+        "def double dup +   # trailing comment\n"
+        "  21\n"
+        "\n"
+        "double  # tail\n";
+    char expr[256], err[DSP_ERR_BUF];
+    int n = dsp_code_split(&ft, text, expr, sizeof expr, err, DSP_ERR_BUF);
+    ASSERT(n == 1);
+    ASSERT(ft.count == 1);
+    ASSERT(strcmp(expr, "21 double") == 0);
+
+    double out_buf[VS];
+    double* outs[] = { out_buf };
+    dsp_graph* g = compile_with_funcs_and_process(expr, &ft, outs, 1);
+    ASSERT(g != NULL);
+    ASSERT_NEAR(out_buf[0], 42.0, 1e-10);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(code_split_defs_only) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    char expr[64], err[DSP_ERR_BUF];
+    int n = dsp_code_split(&ft, "def a 1\r\ndef\tb 2\ndef param gain 0.5\n", expr, sizeof expr, err, DSP_ERR_BUF);
+    ASSERT(n == 3);
+    ASSERT(ft.count == 2);
+    ASSERT(ft.param_count == 1);
+    ASSERT(expr[0] == '\0');
+    PASS();
+}
+
+TEST(code_split_bad_def_is_atomic) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    char expr[64], err[DSP_ERR_BUF];
+    ASSERT(dsp_code_split(&ft, "def keep 1\n", expr, sizeof expr, err, DSP_ERR_BUF) == 1);
+    int n = dsp_code_split(&ft, "def a 1\n1 2 +\ndef\n", expr, sizeof expr, err, DSP_ERR_BUF);
+    ASSERT(n == -1);
+    ASSERT(strstr(err, "line 3") != NULL);
+    ASSERT(strstr(err, "missing function name") != NULL);
+    ASSERT(ft.count == 1);
+    ASSERT(expr[0] == '\0');
+    PASS();
+}
+
+TEST(code_split_expr_too_long) {
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    char expr[8], err[DSP_ERR_BUF];
+    ASSERT(dsp_code_split(&ft, "1 2\n3", expr, sizeof expr, err, DSP_ERR_BUF) == 0);
+    ASSERT(strcmp(expr, "1 2 3") == 0);
+    ASSERT(dsp_code_split(&ft, "1 2 3\n4 5 6", expr, sizeof expr, err, DSP_ERR_BUF) == -1);
+    ASSERT(strstr(err, "line 2") != NULL);
+    ASSERT(expr[0] == '\0');
+    PASS();
+}
+
+/* ---- vocabulary (dsp_builtin_name) ---- */
+
+TEST(builtin_names_compile) {
+    int count = 0, saw_add = 0, saw_sinosc = 0, saw_in8 = 0;
+    int n_in = 0;
+    const char* name;
+    for (int i = 0; (name = dsp_builtin_name(i, &n_in)) != NULL; i++) {
+        count++;
+        ASSERT(name[0] != '\0');
+        for (int j = 0; j < i; j++)
+            ASSERT(strcmp(dsp_builtin_name(j, NULL), name) != 0);
+        saw_add |= strcmp(name, "add") == 0;
+        saw_sinosc |= strcmp(name, "sinosc") == 0;
+        saw_in8 |= strcmp(name, "in8") == 0;
+        if (n_in < 0)
+            continue;
+        /* every op with a fixed arity compiles given that many constants */
+        char expr[128] = "";
+        for (int k = 0; k < n_in; k++)
+            strcat(expr, "0.5 ");
+        strcat(expr, name);
+        char err[DSP_ERR_BUF];
+        dsp_graph* g = dsp_compile(expr, SR, VS, NULL, err, DSP_ERR_BUF);
+        if (!g)
+            printf("\n    %s: %s ", expr, err);
+        ASSERT(g != NULL);
+        dsp_graph_free(g);
+    }
+    ASSERT(saw_add && saw_sinosc && saw_in8);
+    ASSERT(count > 60);
+    ASSERT(dsp_builtin_name(-1, NULL) == NULL);
+    ASSERT(dsp_builtin_name(count, NULL) == NULL);
+    PASS();
+}
+
 int main(void)
 {
     printf("dsp_graph tests:\n\n");
@@ -3368,6 +3468,13 @@ int main(void)
     run_test_load_text_prelude();
     run_test_load_text_crlf();
     run_test_load_text_empty();
+
+    /* editor blocks and vocabulary */
+    run_test_code_split_defs_and_expr();
+    run_test_code_split_defs_only();
+    run_test_code_split_bad_def_is_atomic();
+    run_test_code_split_expr_too_long();
+    run_test_builtin_names_compile();
 
     /* review follow-up */
     run_test_slot_basic();

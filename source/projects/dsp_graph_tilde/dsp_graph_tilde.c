@@ -15,6 +15,7 @@
  *
  *  Messages:
  *    <expr>    -- compile and run RPN expression (anything/list handler)
+ *    code <text> -- editor block: def lines define, other lines compile as one expression
  *    param <name> <value> -- set a named param without recompiling
  *    param <name> default -- restore one param to its default
  *    params    -- list params: "param <name> <value>" per param on info outlet
@@ -65,6 +66,8 @@ static void  dg_perform64(t_dsp_graph_tilde* x, t_object* dsp64,
                            double** outs, long numouts,
                            long sampleframes, long flags, void* userparam);
 static void  dg_anything(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* argv);
+static void  dg_compile_text(t_dsp_graph_tilde* x, const char* text);
+static void  dg_code(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* argv);
 static void  dg_stop(t_dsp_graph_tilde* x);
 static void  dg_param(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* argv);
 static void  dg_params(t_dsp_graph_tilde* x);
@@ -93,6 +96,7 @@ void ext_main(void* r)
     class_addmethod(c, (method)dg_dsp64,    "dsp64",    A_CANT, 0);
     class_addmethod(c, (method)dg_anything,  "anything", A_GIMME, 0);
     class_addmethod(c, (method)dg_anything,  "list",     A_GIMME, 0);
+    class_addmethod(c, (method)dg_code,      "code",     A_GIMME, 0);
     class_addmethod(c, (method)dg_stop,      "stop",     0);
     class_addmethod(c, (method)dg_param,     "param",    A_GIMME, 0);
     class_addmethod(c, (method)dg_params,    "params",   0);
@@ -272,7 +276,13 @@ static void dg_anything(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* ar
         return;
     }
 
-    /* save expression for recompilation on sr/vs change */
+    dg_compile_text(x, text);
+    sysmem_freeptr(text);
+}
+
+/* Compiles and installs `text`; keeps it for recompilation on sr/vs change. */
+static void dg_compile_text(t_dsp_graph_tilde* x, const char* text)
+{
     strncpy(x->code, text, DG_CODE_BUF - 1);
     x->code[DG_CODE_BUF - 1] = '\0';
 
@@ -280,8 +290,6 @@ static void dg_anything(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* ar
     dsp_graph* new_graph = dsp_compile(text, x->sample_rate,
                                        x->vector_size, &x->funcs,
                                        dsp_err, DG_ERR_BUF);
-    sysmem_freeptr(text);
-
     if (!new_graph) {
         object_error((t_object*)x, "compile error: %s", dsp_err);
         return;
@@ -293,6 +301,38 @@ static void dg_anything(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* ar
     if (x->verbose)
         object_post((t_object*)x, "compiled (%d nodes)",
                     new_graph->node_count);
+}
+
+/* An editor block: def lines define, the other lines compile as one expression. */
+static void dg_code(t_dsp_graph_tilde* x, t_symbol* s, long argc, t_atom* argv)
+{
+    (void)s;
+    char* owned = NULL;
+    const char* text;
+    if (argc == 1 && atom_gettype(argv) == A_SYM) {
+        text = atom_getsym(argv)->s_name;
+    } else {
+        long textsize = 0;
+        if (atom_gettext(argc, argv, &textsize, &owned,
+                         OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE) != MAX_ERR_NONE || !owned) {
+            object_error((t_object*)x, "code: failed to convert message to text");
+            if (owned) sysmem_freeptr(owned);
+            return;
+        }
+        text = owned;
+    }
+
+    char expr[DG_CODE_BUF], err[DG_ERR_BUF];
+    int n = dsp_code_split(&x->funcs, text, expr, DG_CODE_BUF, err, DG_ERR_BUF);
+    if (owned) sysmem_freeptr(owned);
+    if (n < 0) {
+        object_error((t_object*)x, "code: %s", err);
+        return;
+    }
+    if (n > 0 && x->verbose)
+        object_post((t_object*)x, "defined %d function(s)", n);
+    if (expr[0])
+        dg_compile_text(x, expr);
 }
 
 static void dg_stop(t_dsp_graph_tilde* x)

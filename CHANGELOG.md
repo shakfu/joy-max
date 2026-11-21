@@ -4,6 +4,10 @@
 
 ### Added
 
+- **`joy_code`**: an in-patch editor for `joy`, `joy~` and `dsp_graph~`, ported from `py_code` with its LSP client removed. `@dialect joy` parses with the vendored `tree-sitter-joy`; `@dialect dsp` with a new `tree-sitter-joydsp` grammar (`joy_code/grammars/`). The DSP dialect gets its own grammar because `tree-sitter-joy` reads `let | a b |` as an error and has no line-ended `def`. A Joy unit ends at a top-level `.`, a DSP definition at a newline. Highlight roles and completion come from the interpreter's primitive table (via `joy_code/tools/gen_joy_words.py`) and from libdsp's new `dsp_builtin_name`, not a hand-kept list. A Joy primitive counts as a combinator when its signature quotes a program (`[P]`, `[body]`).
+
+- **`code <text>`** message (`joy`, `joy~`, `dsp_graph~`): takes an editor block as one symbol. `joy` runs it with the new `joy_eval_block_keep` (`joy_core/joy_max_bridge.h`). `joy_eval_string_keep` stops at the first `.` and leaves the rest of the text in the scanner's pushback, where the next message reads it first. The DSP objects split the block with libdsp's new `dsp_code_split`. It strips `#` comments anywhere on a line, because the RPN tokenizer has none. The `def` lines go to a copy of the function table, which replaces the original only if every line parses.
+
 - **Named params**: `<number> param <name>` declares a parameter; the `param <name> <value>` message sets it without recompiling, smoothed over 10 ms. The `params` message sends `param <name> <value>` per param out the info outlet, in the same form the inlet accepts. Runtime values survive a recompile when the default text is unchanged. The message is `param`, not `set`, because `set` is a Joy word and `joy~` passes unknown messages to Joy.
 
 - **`getbuf <name>`** and **`putbuf <name>`** (`joy~`): copy a `buffer~` to and from the Joy stack, one list of floats per channel, channel 1 deepest. `putbuf` resizes the `buffer~` to the data's length, so a generated wavetable is not cut to the old size. The values are lists rather than Joy vectors, because `map`, `vscale` and `v+` reject vectors. The list code is in `joy_core/joy_lists.c`, with no Max dependency, so `make test` now also runs `test_joy_lists`. See `docs/dev/buffers.md`.
@@ -145,6 +149,8 @@
 
 ### Changed
 
+- `dsp_func_load_text` accepts a tab after `def`, and reports a bare `def` as a missing name instead of "expected 'def'".
+
 - Vendored Joy (`source/projects/joy`) updated to upstream `a7c26ac`: `let`, `match` and `cases` substitute values into the body instead of rebinding the global symbol table. See `source/projects/joy/doc/dev/lexical-let.md`.
 
 - **`pink`** uses Paul Kellet's refined filter instead of 3-row Voss-McCartney, which was only roughly -3 dB/octave.
@@ -160,6 +166,8 @@
 - **Stale `joy_tilde.c` comment**: `joy_tilde_dsp_msg` comment block updated to reflect the full current token set.
 
 ### Tests
+
+- `joy_code_tests` (111) joins `make test`: both grammars' highlighting, evaluation spans, indentation, vocabulary, and the editor core carried over from `py_code`. libdsp gains 5 tests (167 -> 172) for `dsp_code_split` and `dsp_builtin_name`; the latter compiles every builtin with its declared input count. `test_joy_lists` covers `joy_eval_block_keep`, including that nothing leaks into the next eval.
 
 - 54 new tests (113 -> 167), plus `test_joy_lists` (list round trip, `map` on a pushed list, two 1M-sample lists across collections, accepted value types): graph slot hand-off and swap stress (run clean under ASan and TSan), params, header params (lookup, validation, re-declaration, loading), param reset, units, scoping, lexical lookup and shadowing, every new node, noise colour ordering, SVF at Q <= 0, prelude `scale`/`smoothstep`/`pluck`, `example_files_compile`, which loads the shipped `prelude.dsp` and `drums.dsp` together and compiles every definition, Euclidean onset positions and rotation, and drum voice level and decay.
 

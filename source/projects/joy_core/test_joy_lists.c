@@ -101,11 +101,64 @@ static void test_numbers_len_types(void)
     joy_destroy(ctx);
 }
 
+/* top of stack as an integer, or -999 */
+static long top_int(pEnv env)
+{
+    if (!env->stck || nodetype(env->stck) != INTEGER_)
+        return -999;
+    return (long)nodevalue(env->stck).num;
+}
+
+static void test_block_keep(void)
+{
+    JoyContext* ctx = new_ctx();
+    pEnv env = joy_get_env(ctx);
+
+    /* every statement runs; results stay on the stack */
+    CHECK(joy_eval_block_keep(ctx, "1 2 + .\n# comment\n10 4 - .") == JOY_OK);
+    CHECK(joy_stack_depth(ctx) == 2);
+    CHECK(top_int(env) == 6);
+
+    /* a definition, then a use of it, in one block */
+    joy_stack_clear(ctx);
+    CHECK(joy_eval_block_keep(ctx, "DEFINE sq == dup * .\n7 sq .") == JOY_OK);
+    CHECK(joy_stack_depth(ctx) == 1);
+    CHECK(top_int(env) == 49);
+
+    /* text after the last '.' runs as a statement */
+    joy_stack_clear(ctx);
+    CHECK(joy_eval_block_keep(ctx, "2 3 * . 4 5 +") == JOY_OK);
+    CHECK(joy_stack_depth(ctx) == 2);
+    CHECK(top_int(env) == 9);
+
+    /* nothing is left in the pushback for the next eval */
+    joy_stack_clear(ctx);
+    CHECK(joy_eval_string_keep(ctx, "42 .") == JOY_OK);
+    CHECK(joy_stack_depth(ctx) == 1);
+    CHECK(top_int(env) == 42);
+
+    /* a runtime error drops the rest of the block */
+    joy_stack_clear(ctx);
+    CHECK(joy_eval_block_keep(ctx, "pop .\n5 .") != JOY_OK);
+    joy_stack_clear(ctx);
+    CHECK(joy_eval_string_keep(ctx, "8 .") == JOY_OK);
+    CHECK(joy_stack_depth(ctx) == 1);
+    CHECK(top_int(env) == 8);
+
+    /* empty and comment-only blocks */
+    joy_stack_clear(ctx);
+    CHECK(joy_eval_block_keep(ctx, "") == JOY_OK);
+    CHECK(joy_eval_block_keep(ctx, "# only a comment\n") == JOY_OK);
+    CHECK(joy_stack_depth(ctx) == 0);
+    joy_destroy(ctx);
+}
+
 int main(void)
 {
     test_roundtrip_and_map();
     test_large_survives_gc();
     test_numbers_len_types();
+    test_block_keep();
     printf("joy_lists tests: %s\n", failed ? "FAILED" : "passed");
     return failed != 0;
 }

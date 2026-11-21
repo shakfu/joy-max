@@ -26,6 +26,7 @@ typedef struct _joy_obj {
     size_t      output_len;
     size_t      output_cap;
     char        last_code[JOY_MAX_CODE_BUF];
+    long        last_is_block;   /* last_code came from `code` */
     void*       result_outlet;
     void*       error_outlet;
     long        verbose;
@@ -55,6 +56,8 @@ static void  output_buf_append_char(t_joy_obj* x, int ch);
 static void  output_buf_append_str(t_joy_obj* x, const char* s);
 static void  joy_obj_init_context(t_joy_obj* x);
 static void  joy_obj_eval(t_joy_obj* x, const char* code);
+static void  joy_obj_run(t_joy_obj* x, const char* code, int block);
+static void  joy_obj_code(t_joy_obj* x, t_symbol* s, long argc, t_atom* argv);
 static void  joy_obj_eval_atoms(t_joy_obj* x, long argc, t_atom* argv);
 static int   joy_node_to_atoms(t_joy_obj* x, pEnv env, Index n, t_atom* atoms, int max_atoms);
 static void  joy_obj_output_stack_top(t_joy_obj* x);
@@ -77,6 +80,7 @@ void ext_main(void* r)
     class_addmethod(c, (method)joy_obj_anything, "anything", A_GIMME, 0);
     class_addmethod(c, (method)joy_obj_anything, "list",    A_GIMME, 0);
     class_addmethod(c, (method)joy_obj_bang,     "bang",     0);
+    class_addmethod(c, (method)joy_obj_code,     "code",     A_GIMME, 0);
     class_addmethod(c, (method)joy_obj_clear,    "clear",    0);
     class_addmethod(c, (method)joy_obj_stack,    "stack",    0);
     class_addmethod(c, (method)joy_obj_reset,    "reset",    0);
@@ -105,6 +109,7 @@ static void* joy_obj_new(t_symbol* s, long argc, t_atom* argv)
     x->output_buf = (char*)sysmem_newptr(x->output_cap);
     x->output_len = 0;
     x->last_code[0] = '\0';
+    x->last_is_block = 0;
     x->verbose = 0;
 
     /* process attributes */
@@ -176,13 +181,42 @@ static void joy_obj_anything(t_joy_obj* x, t_symbol* s, long argc, t_atom* argv)
     joy_obj_eval_atoms(x, argc + offset, atoms);
 }
 
+/* An editor block: every statement runs, newlines and comments intact. */
+static void joy_obj_code(t_joy_obj* x, t_symbol* s, long argc, t_atom* argv)
+{
+    (void)s;
+    char* owned = NULL;
+    const char* text;
+    if (argc == 1 && atom_gettype(argv) == A_SYM) {
+        text = atom_getsym(argv)->s_name;
+    } else {
+        long textsize = 0;
+        if (atom_gettext(argc, argv, &textsize, &owned,
+                         OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE) != MAX_ERR_NONE || !owned) {
+            object_error((t_object*)x, "joy: code: failed to convert message to text");
+            if (owned) sysmem_freeptr(owned);
+            return;
+        }
+        text = owned;
+    }
+
+    if (strlen(text) >= JOY_MAX_CODE_BUF) {
+        object_error((t_object*)x, "joy: code too long (%d bytes max)", JOY_MAX_CODE_BUF - 1);
+    } else {
+        strcpy(x->last_code, text);
+        x->last_is_block = 1;
+        joy_obj_run(x, x->last_code, 1);
+    }
+    if (owned) sysmem_freeptr(owned);
+}
+
 static void joy_obj_bang(t_joy_obj* x)
 {
     if (x->last_code[0] == '\0') {
         object_error((t_object*)x, "joy: no code to re-evaluate");
         return;
     }
-    joy_obj_eval(x, x->last_code);
+    joy_obj_run(x, x->last_code, (int)x->last_is_block);
 }
 
 static void joy_obj_clear(t_joy_obj* x)
@@ -332,11 +366,17 @@ static void joy_obj_eval_atoms(t_joy_obj* x, long argc, t_atom* argv)
     /* save for bang replay */
     strncpy(x->last_code, code, JOY_MAX_CODE_BUF - 1);
     x->last_code[JOY_MAX_CODE_BUF - 1] = '\0';
+    x->last_is_block = 0;
 
     joy_obj_eval(x, code);
 }
 
 static void joy_obj_eval(t_joy_obj* x, const char* code)
+{
+    joy_obj_run(x, code, 0);
+}
+
+static void joy_obj_run(t_joy_obj* x, const char* code, int block)
 {
     if (!x->ctx) {
         object_error((t_object*)x, "joy: no interpreter context");
@@ -348,7 +388,8 @@ static void joy_obj_eval(t_joy_obj* x, const char* code)
     if (x->verbose)
         object_post((t_object*)x, "joy eval: %s", code);
 
-    JoyResult result = joy_eval_string_keep(x->ctx, code);
+    JoyResult result = block ? joy_eval_block_keep(x->ctx, code)
+                             : joy_eval_string_keep(x->ctx, code);
 
     if (x->verbose)
         object_post((t_object*)x, "joy result: %s, stack depth: %zu",

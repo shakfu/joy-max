@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: MIT
+/* syntax_test.cpp -- headless checks for joy_syntax, both dialects. */
+
+#include "test.h"
+
+#include "joy_syntax.h"
+
+#include <fstream>
+#include <sstream>
+
+using namespace joy_code;
+
+/* Role of the byte at `col` on `line`. */
+static TokenType role_at(Syntax &s, int line, int col) {
+	for (const Token &t : s.tokens(line))
+		if (col >= t.col && col < t.col + t.length)
+			return t.type;
+	return TokenTypeCount;
+}
+
+/* Role of the first occurrence of `needle` on `line`. */
+static TokenType role_of(Syntax &s, int line, const std::string &needle) {
+	int ls = 0;
+	for (int l = 0, i = 0; l < line; ++i)
+		if (s.text()[(size_t)i] == '\n')
+			++l, ls = i + 1;
+	const size_t k = s.text().find(needle, (size_t)ls);
+	return k == std::string::npos ? TokenTypeCount : role_at(s, line, (int)k - ls);
+}
+
+static Syntax &with(Syntax &s, const std::string &text) {
+	static int rev = 0;
+	s.update(text, ++rev);
+	return s;
+}
+
+static std::string span_text(const Syntax &s, EvalSpan sp) {
+	return sp.has_value() ? s.text().substr((size_t)sp.start, (size_t)(sp.end - sp.start)) : "<none>";
+}
+
+static int offset_of(const Syntax &s, const std::string &needle) { return (int)s.text().find(needle); }
+
+static std::string read(const std::string &path) {
+	std::ifstream f(path);
+	std::ostringstream ss;
+	ss << f.rdbuf();
+	return ss.str();
+}
+
+/* --- dialects and vocabulary ---------------------------------------------- */
+
+TEST(dialect_names) {
+	Dialect d = DialectJoy;
+	CHECK(dialect_find("dsp", &d));
+	CHECK_EQ(d, DialectDsp);
+	CHECK(dialect_find("joy", &d));
+	CHECK_EQ(d, DialectJoy);
+	CHECK(!dialect_find("python", &d));
+	CHECK_EQ(std::string(dialect_name(DialectDsp)), std::string("dsp"));
+}
+
+TEST(vocabulary_joy) {
+	const Word *dup = find_word(DialectJoy, "dup");
+	CHECK(dup != nullptr);
+	CHECK_EQ(dup->sig, std::string("X  ->  X X"));
+	CHECK_EQ(dup->role, Builtin);
+	CHECK_EQ(find_word(DialectJoy, "map")->role, Combinator);
+	CHECK_EQ(find_word(DialectJoy, "ifte")->role, Combinator);
+	CHECK_EQ(find_word(DialectJoy, "+")->role, Builtin); /* "+\0plus" in the table */
+	CHECK_EQ(find_word(DialectJoy, "DEFINE")->role, Keyword);
+	CHECK(find_word(DialectJoy, "plus") == nullptr);
+	CHECK(find_word(DialectJoy, "genrecaux") == nullptr);
+	CHECK(find_word(DialectJoy, "sinosc") == nullptr);
+	const std::vector<Word> &v = vocabulary(DialectJoy);
+	CHECK(v.size() > 250);
+	for (size_t i = 1; i < v.size(); ++i)
+		CHECK(v[i - 1].name < v[i].name); /* sorted, unique */
+}
+
+TEST(vocabulary_dsp) {
+	CHECK_EQ(find_word(DialectDsp, "sinosc")->sig, std::string("1 input"));
+	CHECK_EQ(find_word(DialectDsp, "svflp")->role, Builtin);
+	CHECK_EQ(find_word(DialectDsp, "mix")->sig, std::string("3 inputs"));
+	CHECK_EQ(find_word(DialectDsp, "lerp")->sig, std::string("3 inputs")); /* alias */
+	CHECK_EQ(find_word(DialectDsp, "in1")->role, Special);
+	CHECK_EQ(find_word(DialectDsp, "fbwrite4")->role, Special);
+	CHECK_EQ(find_word(DialectDsp, "sr")->role, Special);
+	CHECK_EQ(find_word(DialectDsp, "let")->role, Keyword);
+	CHECK_EQ(find_word(DialectDsp, "def")->role, Keyword);
+	CHECK_EQ(find_word(DialectDsp, "dup")->sig, std::string(""));
+	CHECK(find_word(DialectDsp, "ifte") == nullptr);
+	const std::vector<Word> &v = vocabulary(DialectDsp);
+	for (size_t i = 1; i < v.size(); ++i)
+		CHECK(v[i - 1].name < v[i].name);
+}
+
+/* --- highlight ------------------------------------------------------------ */
+
+TEST(queries_compile) {
+	/* A broken query leaves every byte Default. */
+	Syntax j(DialectJoy);
+	with(j, "1 2 + .\n");
+	CHECK_EQ(role_at(j, 0, 4), Operator);
+	Syntax d(DialectDsp);
+	with(d, "1 2 +\n");
+	CHECK_EQ(role_at(d, 0, 4), Operator);
+}
+
+TEST(tokens_cover_line_without_gaps) {
+	Syntax s;
+	with(s, "DEFINE sq == dup * .\n  [1 2] [sq] map .  # done\n");
+	const int len[2] = {20, 26};
+	for (int line = 0; line < 2; ++line) {
+		int col = 0;
+		for (const Token &t : s.tokens(line)) {
+			CHECK_EQ(t.col, col);
+			col += t.length;
+		}
+		CHECK_EQ(col, len[line]);
+	}
+}
+
+TEST(roles_joy) {
+	Syntax s;
+	with(s, "DEFINE sq == dup * .\n"
+			"[1 2.5] [sq] map true 'a \"hi\" . # c\n"
+			"(* block *) {1 2} v[1 2] mystery .\n"
+			"$ ls\n");
+	CHECK_EQ(role_of(s, 0, "DEFINE"), Keyword);
+	CHECK_EQ(role_of(s, 0, "sq"), Function);
+	CHECK_EQ(role_of(s, 0, "=="), Keyword);
+	CHECK_EQ(role_of(s, 0, "dup"), Builtin);
+	CHECK_EQ(role_of(s, 0, "*"), Operator);
+	CHECK_EQ(role_of(s, 0, "."), Operator);
+	CHECK_EQ(role_of(s, 1, "["), Bracket);
+	CHECK_EQ(role_of(s, 1, "1"), Number);
+	CHECK_EQ(role_of(s, 1, "2.5"), Number);
+	CHECK_EQ(role_of(s, 1, "sq"), Function); /* defined in the document */
+	CHECK_EQ(role_of(s, 1, "map"), Combinator);
+	CHECK_EQ(role_of(s, 1, "true"), Constant);
+	CHECK_EQ(role_of(s, 1, "'a"), Char);
+	CHECK_EQ(role_of(s, 1, "\"hi\""), String);
+	CHECK_EQ(role_of(s, 1, "# c"), Comment);
+	CHECK_EQ(role_of(s, 2, "(* block *)"), Comment);
+	CHECK_EQ(role_of(s, 2, "{"), Bracket);
+	CHECK_EQ(role_of(s, 2, "v["), Bracket);
+	CHECK_EQ(role_of(s, 2, "mystery"), Default);
+	CHECK_EQ(role_of(s, 3, "$ ls"), Special);
+	CHECK(!s.has_error());
+}
+
+TEST(roles_dsp) {
+	Syntax s(DialectDsp);
+	with(s, "def kick let | t | t 0.04 decay 120 * sinosc\n"
+			"def param gain 0.5\n"
+			"in1 kick 0.5 param cut -3 1e3 + # tail\n");
+	CHECK_EQ(role_of(s, 0, "def"), Keyword);
+	CHECK_EQ(role_of(s, 0, "kick"), Function);
+	CHECK_EQ(role_of(s, 0, "let"), Keyword);
+	CHECK_EQ(role_of(s, 0, "|"), Bracket);
+	CHECK_EQ(role_at(s, 0, 15), Special);   /* `t` in `| t |` */
+	CHECK_EQ(role_of(s, 0, "0.04"), Number);
+	CHECK_EQ(role_of(s, 0, "decay"), Builtin);
+	CHECK_EQ(role_of(s, 0, "*"), Operator);
+	CHECK_EQ(role_of(s, 1, "param"), Keyword);
+	CHECK_EQ(role_of(s, 1, "gain"), Function);
+	CHECK_EQ(role_of(s, 2, "in1"), Special);
+	CHECK_EQ(role_of(s, 2, "kick"), Function); /* defined in the document */
+	CHECK_EQ(role_of(s, 2, "cut"), Special);
+	CHECK_EQ(role_of(s, 2, "-3"), Number);
+	CHECK_EQ(role_of(s, 2, "1e3"), Number);
+	CHECK_EQ(role_of(s, 2, "# tail"), Comment);
+	CHECK(!s.has_error());
+}
+
+TEST(dialect_switch_reparses) {
+	Syntax s;
+	with(s, "1 sinosc .\n");
+	CHECK_EQ(role_of(s, 0, "sinosc"), Default);
+	const int p = s.parses();
+	s.set_dialect(DialectDsp);
+	CHECK_EQ(s.dialect(), DialectDsp);
+	s.update("1 sinosc .\n", 99999); /* new grammar: parses even with the text unchanged */
+	CHECK_EQ(s.parses(), p + 1);
+	CHECK_EQ(role_of(s, 0, "sinosc"), Builtin);
+	CHECK(s.has_error()); /* '.' is no DSP token */
+	s.set_dialect(DialectDsp); /* same dialect: no reset */
+	s.update("1 sinosc .\n", 99999);
+	CHECK_EQ(s.parses(), p + 1);
+}
+
+TEST(incremental_update) {
+	Syntax s;
+	s.update("1 .\n", 1);
+	s.update("1 .\n", 1); /* same revision: no parse */
+	CHECK_EQ(s.parses(), 1);
+	s.update("12 .\n\"x\" .\n", 2);
+	CHECK_EQ(s.parses(), 2);
+	CHECK_EQ(role_at(s, 0, 1), Number);
+	CHECK_EQ(role_at(s, 1, 1), String);
+	s.update("\"x\" .\n", 3); /* delete the first line */
+	CHECK_EQ(role_at(s, 0, 1), String);
+	CHECK(!s.has_error());
+}
+
+TEST(incremental_matches_fresh) {
+	const char *steps[] = {
+		"",
+		"D",
+		"DEFINE sq == dup * .\n",
+		"DEFINE sq == dup * .\n\"open string\n3 sq .\n", /* a string over the rest */
+		"DEFINE sq == dup * .\n\"closed\" 3 sq .\n",
+		"(* open block\nDEFINE sq == dup * .\n",
+		"(* \xc3\xa9 *) 'x [1 [2]] .\n",
+	};
+	Syntax inc;
+	int rev = 0;
+	for (const char *t : steps) {
+		inc.update(t, ++rev);
+		Syntax fresh;
+		fresh.update(t, 1);
+		CHECK_EQ(inc.line_count(), fresh.line_count());
+		for (int line = 0; line < fresh.line_count(); ++line) {
+			const std::vector<Token> &a = inc.tokens(line), &b = fresh.tokens(line);
+			CHECK_EQ(a.size(), b.size());
+			for (size_t k = 0; k < a.size() && k < b.size(); ++k) {
+				CHECK_EQ(a[k].col, b[k].col);
+				CHECK_EQ(a[k].type, b[k].type);
+			}
+		}
+	}
+}
+
+TEST(example_files_parse_clean) {
+	Syntax s(DialectDsp);
+	for (const char *f : {"drums.dsp", "prelude.dsp"}) {
+		const std::string text = read(std::string(JOY_CODE_EXAMPLES_DIR) + "/" + f);
+		CHECK(!text.empty());
+		with(s, text);
+		CHECK(!s.has_error());
+		CHECK(s.errors().empty());
+	}
+}
+
+/* --- brackets and indentation --------------------------------------------- */
+
+TEST(brackets) {
+	Syntax s;
+	with(s, "[1 [2] \"]\" {3}] .\n");
+	BracketMatch m = s.match_bracket(0); /* before the outer [ */
+	CHECK_EQ(m.first, 0);
+	CHECK_EQ(m.second, 14);
+	m = s.match_bracket(15); /* after the outer ] */
+	CHECK_EQ(m.first, 0);
+	CHECK_EQ(m.second, 14);
+	m = s.match_bracket(3);
+	CHECK_EQ(m.first, 3);
+	CHECK_EQ(m.second, 5);
+	m = s.match_bracket(11);
+	CHECK_EQ(m.first, 11);
+	CHECK_EQ(m.second, 13);
+	CHECK(!s.match_bracket(8).valid()); /* inside the string: not a bracket leaf */
+	CHECK(!s.match_bracket(1).valid());
+}
+
+TEST(brackets_unbalanced) {
+	Syntax s;
+	with(s, "[1 [2 .\n");
+	CHECK(!s.match_bracket(0).valid());
+	with(s, "1 2] .\n");
+	CHECK(!s.match_bracket(4).valid());
+}
+
+TEST(indent_rules_joy) {
+	Syntax s;
+	const int tab = 4;
+	with(s, "DEFINE\n");
+	CHECK_EQ(s.indent_at(6, tab), 4); /* after a library keyword */
+	with(s, "DEFINE\n    sq == dup *;\n");
+	CHECK_EQ(s.indent_at(offset_of(s, ";") + 1, tab), 4); /* between definitions: keep */
+	with(s, "    cube == dup sq * .\n");
+	CHECK_EQ(s.indent_at(offset_of(s, ".") + 1, tab), 0); /* the unit ended */
+	with(s, "[1 2\n");
+	CHECK_EQ(s.indent_at(4, tab), 1); /* align with the first item after [ */
+	with(s, "  [\n");
+	CHECK_EQ(s.indent_at(3, tab), 6); /* opener ends the line: its line + tab */
+	with(s, "  1 2\n");
+	CHECK_EQ(s.indent_at(5, tab), 2); /* keep */
+	with(s, "  # note\n");
+	CHECK_EQ(s.indent_at(8, tab), 2);
+	with(s, "  \"a [b\n");
+	CHECK_EQ(s.indent_at(6, tab), 2); /* inside a string */
+}
+
+TEST(indent_rules_dsp) {
+	Syntax s(DialectDsp);
+	with(s, "  440 sinosc\n");
+	CHECK_EQ(s.indent_at(12, 4), 2);
+	with(s, "def x 1\n");
+	CHECK_EQ(s.indent_at(7, 4), 0);
+}
+
+TEST(reindent_rules) {
+	Syntax s;
+	with(s, "  [1\n      ]\n");
+	CHECK_EQ(s.reindent_at(offset_of(s, "]") + 1, 4), 2);
+	with(s, "  [1\n  ]\n");
+	CHECK_EQ(s.reindent_at(offset_of(s, "]") + 1, 4), -1); /* already there */
+	with(s, "  [1 ]\n");
+	CHECK_EQ(s.reindent_at(offset_of(s, "]") + 1, 4), -1); /* not first on its line */
+	with(s, "  1 .\n");
+	CHECK_EQ(s.reindent_at(offset_of(s, ".") + 1, 4), -1);
+}
+
+/* --- evaluation spans ----------------------------------------------------- */
+
+TEST(eval_spans_joy) {
+	Syntax s;
+	with(s, "DEFINE\n"
+			"  sq == dup *;\n"
+			"  cube == dup sq * .\n"
+			"# comment\n"
+			"3 cube .\n"
+			"\n"
+			"4 sq . 5 sq .\n"
+			"1 2\n"
+			"+");
+	const std::string def = "DEFINE\n  sq == dup *;\n  cube == dup sq * .";
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "sq =="), -1, -1, EvalModeBlock)), def);
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "cube =="), -1, -1, EvalModeBlock)), def);
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "# comment"), -1, -1, EvalModeBlock)), "# comment");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "3 cube"), -1, -1, EvalModeBlock)), "3 cube .");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "\n\n") + 1, -1, -1, EvalModeBlock)), "<none>");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "4 sq"), -1, -1, EvalModeBlock)), "4 sq .");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "5 sq"), -1, -1, EvalModeBlock)), "5 sq .");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "1 2"), -1, -1, EvalModeBlock)), "1 2\n+");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "sq =="), -1, -1, EvalModeLine)), "  sq == dup *;");
+	const int a = offset_of(s, "dup"), b = a + 3;
+	CHECK_EQ(span_text(s, s.eval_span(0, a, b, EvalModeBlock)), "dup"); /* a selection wins */
+	CHECK_EQ(span_text(s, s.eval_span(0, -1, -1, EvalModeDocument)), s.text());
+}
+
+TEST(eval_spans_dsp) {
+	Syntax s(DialectDsp);
+	with(s, "def double dup +\n"
+			"def param gain 0.5\n"
+			"# voice\n"
+			"440 sinosc\n"
+			"  gain *\n"
+			"\n"
+			"in1 double\n");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "double dup"), -1, -1, EvalModeBlock)), "def double dup +");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "gain 0.5"), -1, -1, EvalModeBlock)), "def param gain 0.5");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "sinosc"), -1, -1, EvalModeBlock)), "440 sinosc\n  gain *");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "gain *"), -1, -1, EvalModeBlock)), "440 sinosc\n  gain *");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "# voice"), -1, -1, EvalModeBlock)), "# voice");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "\n\n") + 1, -1, -1, EvalModeBlock)), "<none>");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "in1"), -1, -1, EvalModeBlock)), "in1 double");
+	CHECK_EQ(span_text(s, s.eval_span(offset_of(s, "gain *"), -1, -1, EvalModeLine)), "  gain *");
+}
+
+/* --- status bar ------------------------------------------------------------ */
+
+TEST(errors_and_words) {
+	Syntax s;
+	with(s, "[1 2 dup] map .\n");
+	CHECK(s.errors().empty());
+	CHECK_EQ(s.word_at(offset_of(s, "dup")), std::string("dup"));
+	CHECK_EQ(s.word_at(offset_of(s, "dup") + 3), std::string("dup")); /* just after it */
+	CHECK_EQ(s.word_at(offset_of(s, "map") + 1), std::string("map"));
+	CHECK_EQ(s.word_at(1), std::string(""));                           /* a number */
+	with(s, "1 2 + .\n");
+	CHECK_EQ(s.word_at(4), std::string("+"));
+	with(s, "[1 2 .\n");
+	CHECK(!s.errors().empty());
+
+	Syntax d(DialectDsp);
+	with(d, "440 sinosc | 0.3 *\n");
+	const std::vector<SyntaxError> e = d.errors();
+	CHECK_EQ(e.size(), (size_t)1);
+	CHECK_EQ(e[0].start, offset_of(d, "|"));
+	CHECK_EQ(e[0].message, std::string("syntax error"));
+	CHECK_EQ(d.word_at(offset_of(d, "sinosc") + 2), std::string("sinosc"));
+}
+
+TEST(dedent_text) {
+	CHECK_EQ(dedent("    1 2 +"), "1 2 +");
+	CHECK_EQ(dedent("    DEFINE\n        a == 1.\n\n    a"), "DEFINE\n    a == 1.\n\na");
+	CHECK_EQ(dedent("x\n  y"), "x\n  y");
+	CHECK_EQ(dedent(""), "");
+}
