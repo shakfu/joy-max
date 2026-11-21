@@ -38,6 +38,8 @@ enum Dialect { DialectJoy = 0, DialectDsp = 1, DialectCount };
 
 const char *dialect_name(Dialect d); /* "joy", "dsp" */
 bool dialect_find(const std::string &name, Dialect *out);
+/* Dialect named by the extension of `path` (".joy", ".dsp", any case). */
+bool dialect_for_path(const std::string &path, Dialect *out);
 
 /* Highlight roles. Each maps to one color attribute of the object. */
 enum TokenType {

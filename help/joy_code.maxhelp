@@ -9,8 +9,30 @@
             "modernui": 1
         },
         "classnamespace": "box",
-        "rect": [ 100.0, 100.0, 830.0, 430.0 ],
+        "rect": [ 100.0, 99.0, 1230.0, 430.0 ],
         "boxes": [
+            {
+                "box": {
+                    "id": "obj-4",
+                    "maxclass": "message",
+                    "numinlets": 2,
+                    "numoutlets": 1,
+                    "outlettype": [ "" ],
+                    "patching_rect": [ 531.0, 317.0, 31.0, 22.0 ],
+                    "text": "stop"
+                }
+            },
+            {
+                "box": {
+                    "id": "obj-2",
+                    "maxclass": "message",
+                    "numinlets": 2,
+                    "numoutlets": 1,
+                    "outlettype": [ "" ],
+                    "patching_rect": [ 950.0, 312.0, 38.0, 22.0 ],
+                    "text": "stop"
+                }
+            },
             {
                 "box": {
                     "fontsize": 14.0,
@@ -107,7 +129,7 @@
                     "dialect": "dsp",
                     "file": "",
                     "id": "obj-ed2",
-                    "joy_code_caret": 154,
+                    "joy_code_caret": 152,
                     "joy_code_scroll": 0.0,
                     "joy_code_text": "# @dialect dsp: def lines define, the other lines\n# of a paragraph compile as one expression.\ndef voice 220 sawbl 1200 0.6 ladder\n\nvoice 0.5 param gain *\n",
                     "maxclass": "joy_code",
@@ -147,9 +169,76 @@
                     "patching_rect": [ 540.0, 356.0, 70.0, 22.0 ],
                     "text": "print dsp"
                 }
+            },
+            {
+                "box": {
+                    "id": "obj-note3",
+                    "maxclass": "comment",
+                    "numinlets": 1,
+                    "numoutlets": 0,
+                    "patching_rect": [ 824.0, 62.0, 380.0, 20.0 ],
+                    "text": "[joy~]: DSP first, else Joy into a looped sample buffer."
+                }
+            },
+            {
+                "box": {
+                    "file": "",
+                    "id": "obj-ed3",
+                    "joy_code_caret": 259,
+                    "joy_code_scroll": 13.0,
+                    "joy_code_text": "# [joy~] tries DSP first. This block is\n# not DSP, so it runs as Joy. The list\n# left on the stack loops as a wavetable:\n# 100 samples of a falling saw.\n# Cmd-Shift-Return sends the block.\nDEFINE\n    saw == dup size 0.004 * 0.2 - swons .\n\n[] 100 [saw] times .\n\n\n",
+                    "maxclass": "joy_code",
+                    "numinlets": 1,
+                    "numoutlets": 1,
+                    "outlettype": [ "" ],
+                    "patching_rect": [ 824.0, 90.0, 380.0, 220.0 ],
+                    "snippets": ""
+                }
+            },
+            {
+                "box": {
+                    "id": "obj-jt",
+                    "maxclass": "newobj",
+                    "numinlets": 1,
+                    "numoutlets": 2,
+                    "outlettype": [ "signal", "" ],
+                    "patching_rect": [ 824.0, 322.0, 70.0, 22.0 ],
+                    "text": "joy~ 1 1"
+                }
+            },
+            {
+                "box": {
+                    "id": "obj-dac3",
+                    "maxclass": "ezdac~",
+                    "numinlets": 2,
+                    "numoutlets": 0,
+                    "patching_rect": [ 824.0, 356.0, 45.0, 45.0 ]
+                }
+            },
+            {
+                "box": {
+                    "id": "obj-print-jt",
+                    "maxclass": "newobj",
+                    "numinlets": 1,
+                    "numoutlets": 0,
+                    "patching_rect": [ 940.0, 356.0, 70.0, 22.0 ],
+                    "text": "print joy~"
+                }
             }
         ],
         "lines": [
+            {
+                "patchline": {
+                    "destination": [ "obj-jt", 0 ],
+                    "source": [ "obj-2", 0 ]
+                }
+            },
+            {
+                "patchline": {
+                    "destination": [ "obj-dg", 0 ],
+                    "source": [ "obj-4", 0 ]
+                }
+            },
             {
                 "patchline": {
                     "destination": [ "obj-ed1", 0 ],
@@ -196,6 +285,12 @@
             },
             {
                 "patchline": {
+                    "destination": [ "obj-jt", 0 ],
+                    "source": [ "obj-ed3", 0 ]
+                }
+            },
+            {
+                "patchline": {
                     "destination": [ "obj-print", 0 ],
                     "source": [ "obj-joy", 0 ]
                 }
@@ -204,6 +299,26 @@
                 "patchline": {
                     "destination": [ "obj-print-err", 0 ],
                     "source": [ "obj-joy", 1 ]
+                }
+            },
+            {
+                "patchline": {
+                    "destination": [ "obj-dac3", 1 ],
+                    "order": 0,
+                    "source": [ "obj-jt", 0 ]
+                }
+            },
+            {
+                "patchline": {
+                    "destination": [ "obj-dac3", 0 ],
+                    "order": 1,
+                    "source": [ "obj-jt", 0 ]
+                }
+            },
+            {
+                "patchline": {
+                    "destination": [ "obj-print-jt", 0 ],
+                    "source": [ "obj-jt", 1 ]
                 }
             }
         ],

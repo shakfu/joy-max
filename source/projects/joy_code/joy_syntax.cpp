@@ -3,6 +3,7 @@
 
 #include "joy_syntax.h"
 
+#include <cctype>
 #include <tree_sitter/api.h>
 
 #include <algorithm>
@@ -27,6 +28,16 @@ bool dialect_find(const std::string &name, Dialect *out) {
 			return true;
 		}
 	return false;
+}
+
+bool dialect_for_path(const std::string &path, Dialect *out) {
+	const size_t dot = path.find_last_of("./");
+	if (dot == std::string::npos || path[dot] != '.')
+		return false;
+	std::string ext = path.substr(dot + 1);
+	for (char &c : ext)
+		c = (char)std::tolower((unsigned char)c);
+	return dialect_find(ext, out);
 }
 
 namespace {
@@ -402,11 +413,31 @@ static TSNode bracket_leaf(TSNode root, int off, char *c) {
 	return n;
 }
 
+/* DSP `let | a b |`: the pipe at `off` pairs with the other pipe of its
+ * binding_list when it is the opener (`first`) or the closer. */
+static bool pipe_pair(TSNode root, const std::string &text, int off, bool first, BracketMatch *r) {
+	if (off < 0 || off >= (int)text.size() || text[(size_t)off] != '|')
+		return false;
+	const TSNode n = ts_node_descendant_for_byte_range(root, (uint32_t)off, (uint32_t)off + 1);
+	const TSNode p = ts_node_parent(n);
+	if (ts_node_is_null(p) || std::strcmp(ts_node_type(p), "binding_list") != 0)
+		return false;
+	const TSNode a = ts_node_child(p, 0), b = ts_node_child(p, ts_node_child_count(p) - 1);
+	if (ts_node_is_missing(a) || ts_node_is_missing(b) || !ts_node_eq(n, first ? a : b))
+		return false;
+	r->first = (int)ts_node_start_byte(a);
+	r->second = (int)ts_node_start_byte(b);
+	return true;
+}
+
 BracketMatch Syntax::match_bracket(int caret) const {
 	BracketMatch r;
 	if (!mTree)
 		return r;
 	const TSNode root = ts_tree_root_node(mTree);
+	if (mDialect == DialectDsp &&
+		(pipe_pair(root, mText, caret, true, &r) || pipe_pair(root, mText, caret - 1, false, &r)))
+		return r;
 	char c = 0;
 	TSNode n{};
 	const int len = (int)mText.size();

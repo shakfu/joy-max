@@ -3,8 +3,8 @@
         "fileversion": 1,
         "appversion": {
             "major": 9,
-            "minor": 1,
-            "revision": 2,
+            "minor": 2,
+            "revision": 1,
             "architecture": "x64",
             "modernui": 1
         },
@@ -13,12 +13,45 @@
         "boxes": [
             {
                 "box": {
+                    "id": "obj-7",
+                    "maxclass": "message",
+                    "numinlets": 2,
+                    "numoutlets": 1,
+                    "outlettype": [ "" ],
+                    "patching_rect": [ 317.0, 103.0, 109.0, 22.0 ],
+                    "text": "1 put . 2 put . 3 put"
+                }
+            },
+            {
+                "box": {
+                    "id": "obj-5",
+                    "maxclass": "message",
+                    "numinlets": 2,
+                    "numoutlets": 1,
+                    "outlettype": [ "" ],
+                    "patching_rect": [ 150.0, 103.0, 150.0, 22.0 ],
+                    "text": "DEFINE sq == dup * . 7 sq"
+                }
+            },
+            {
+                "box": {
+                    "id": "obj-2",
+                    "maxclass": "message",
+                    "numinlets": 2,
+                    "numoutlets": 1,
+                    "outlettype": [ "" ],
+                    "patching_rect": [ 75.0, 103.0, 67.0, 22.0 ],
+                    "text": "1 2 + . 10 *"
+                }
+            },
+            {
+                "box": {
                     "id": "obj-3",
                     "maxclass": "newobj",
                     "numinlets": 1,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 30.0, 217.0, 79.0, 22.0 ],
+                    "patching_rect": [ 30.0, 249.0, 79.0, 22.0 ],
                     "text": "loadmess set"
                 }
             },
@@ -51,7 +84,7 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 30.0, 105.0, 100.0, 22.0 ],
+                    "patching_rect": [ 30.0, 137.0, 43.0, 22.0 ],
                     "text": "2 3 +"
                 }
             },
@@ -62,7 +95,7 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 150.0, 105.0, 120.0, 22.0 ],
+                    "patching_rect": [ 150.0, 137.0, 120.0, 22.0 ],
                     "text": "[1 2 3] [4 5 6] concat"
                 }
             },
@@ -73,7 +106,7 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 290.0, 105.0, 120.0, 22.0 ],
+                    "patching_rect": [ 290.0, 137.0, 120.0, 22.0 ],
                     "text": "[1 2 3 4 5] 0 [+] fold"
                 }
             },
@@ -85,7 +118,7 @@
                     "numoutlets": 1,
                     "outlettype": [ "bang" ],
                     "parameter_enable": 0,
-                    "patching_rect": [ 430.0, 105.0, 24.0, 24.0 ]
+                    "patching_rect": [ 430.0, 137.0, 24.0, 24.0 ]
                 }
             },
             {
@@ -95,7 +128,7 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 470.0, 105.0, 50.0, 22.0 ],
+                    "patching_rect": [ 470.0, 137.0, 50.0, 22.0 ],
                     "text": "clear"
                 }
             },
@@ -106,7 +139,7 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 530.0, 105.0, 50.0, 22.0 ],
+                    "patching_rect": [ 530.0, 137.0, 50.0, 22.0 ],
                     "text": "stack"
                 }
             },
@@ -117,7 +150,7 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 590.0, 105.0, 50.0, 22.0 ],
+                    "patching_rect": [ 590.0, 137.0, 50.0, 22.0 ],
                     "text": "reset"
                 }
             },
@@ -128,7 +161,7 @@
                     "numinlets": 1,
                     "numoutlets": 2,
                     "outlettype": [ "", "" ],
-                    "patching_rect": [ 30.0, 165.0, 420.0, 22.0 ],
+                    "patching_rect": [ 30.0, 197.0, 420.0, 22.0 ],
                     "text": "joy"
                 }
             },
@@ -139,8 +172,8 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 30.0, 255.0, 200.0, 22.0 ],
-                    "text": "1 2 3 4 5"
+                    "patching_rect": [ 30.0, 287.0, 200.0, 22.0 ],
+                    "text": "1 2 3 4 5 6"
                 }
             },
             {
@@ -150,7 +183,8 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 250.0, 255.0, 200.0, 22.0 ]
+                    "patching_rect": [ 250.0, 287.0, 200.0, 22.0 ],
+                    "text": "depth 2"
                 }
             },
             {
@@ -159,7 +193,7 @@
                     "maxclass": "comment",
                     "numinlets": 1,
                     "numoutlets": 0,
-                    "patching_rect": [ 30.0, 280.0, 100.0, 20.0 ],
+                    "patching_rect": [ 30.0, 312.0, 100.0, 20.0 ],
                     "text": "result outlet"
                 }
             },
@@ -169,7 +203,7 @@
                     "maxclass": "comment",
                     "numinlets": 1,
                     "numoutlets": 0,
-                    "patching_rect": [ 250.0, 280.0, 100.0, 20.0 ],
+                    "patching_rect": [ 250.0, 312.0, 100.0, 20.0 ],
                     "text": "error outlet"
                 }
             },
@@ -180,7 +214,7 @@
                     "maxclass": "comment",
                     "numinlets": 1,
                     "numoutlets": 0,
-                    "patching_rect": [ 15.0, 320.0, 300.0, 20.0 ],
+                    "patching_rect": [ 15.0, 352.0, 300.0, 20.0 ],
                     "text": "Messages:"
                 }
             },
@@ -190,7 +224,7 @@
                     "maxclass": "comment",
                     "numinlets": 1,
                     "numoutlets": 0,
-                    "patching_rect": [ 30.0, 345.0, 500.0, 20.0 ],
+                    "patching_rect": [ 30.0, 377.0, 500.0, 20.0 ],
                     "text": "anything - evaluate Joy code (e.g. '2 3 +' or '[1 2 3] reverse')"
                 }
             },
@@ -200,7 +234,7 @@
                     "maxclass": "comment",
                     "numinlets": 1,
                     "numoutlets": 0,
-                    "patching_rect": [ 30.0, 365.0, 500.0, 20.0 ],
+                    "patching_rect": [ 30.0, 397.0, 500.0, 20.0 ],
                     "text": "bang - re-evaluate the last code"
                 }
             },
@@ -210,7 +244,7 @@
                     "maxclass": "comment",
                     "numinlets": 1,
                     "numoutlets": 0,
-                    "patching_rect": [ 30.0, 385.0, 500.0, 20.0 ],
+                    "patching_rect": [ 30.0, 417.0, 500.0, 20.0 ],
                     "text": "clear - clear the Joy stack"
                 }
             },
@@ -220,7 +254,7 @@
                     "maxclass": "comment",
                     "numinlets": 1,
                     "numoutlets": 0,
-                    "patching_rect": [ 30.0, 405.0, 500.0, 20.0 ],
+                    "patching_rect": [ 30.0, 437.0, 500.0, 20.0 ],
                     "text": "stack - output all stack contents from the result outlet"
                 }
             },
@@ -230,12 +264,18 @@
                     "maxclass": "comment",
                     "numinlets": 1,
                     "numoutlets": 0,
-                    "patching_rect": [ 30.0, 425.0, 500.0, 20.0 ],
+                    "patching_rect": [ 30.0, 457.0, 500.0, 20.0 ],
                     "text": "reset - destroy and recreate the Joy interpreter context"
                 }
             }
         ],
         "lines": [
+            {
+                "patchline": {
+                    "destination": [ "obj-joy", 0 ],
+                    "source": [ "obj-2", 0 ]
+                }
+            },
             {
                 "patchline": {
                     "destination": [ "obj-error", 0 ],
@@ -248,6 +288,18 @@
                     "destination": [ "obj-result", 0 ],
                     "order": 1,
                     "source": [ "obj-3", 0 ]
+                }
+            },
+            {
+                "patchline": {
+                    "destination": [ "obj-joy", 0 ],
+                    "source": [ "obj-5", 0 ]
+                }
+            },
+            {
+                "patchline": {
+                    "destination": [ "obj-joy", 0 ],
+                    "source": [ "obj-7", 0 ]
                 }
             },
             {

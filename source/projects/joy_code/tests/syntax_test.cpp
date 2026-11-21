@@ -56,6 +56,11 @@ TEST(dialect_names) {
 	CHECK(dialect_find("joy", &d));
 	CHECK_EQ(d, DialectJoy);
 	CHECK(!dialect_find("python", &d));
+	CHECK(dialect_for_path("/a/b/drums.DSP", &d) && d == DialectDsp);
+	CHECK(dialect_for_path("x.joy", &d) && d == DialectJoy);
+	CHECK(!dialect_for_path("notes.txt", &d));
+	CHECK(!dialect_for_path("/a.dsp/joy", &d));
+	CHECK(!dialect_for_path("dsp", &d));
 	CHECK_EQ(std::string(dialect_name(DialectDsp)), std::string("dsp"));
 }
 
@@ -269,6 +274,23 @@ TEST(brackets_unbalanced) {
 	CHECK(!s.match_bracket(0).valid());
 	with(s, "1 2] .\n");
 	CHECK(!s.match_bracket(4).valid());
+}
+
+TEST(brackets_dsp_pipes) {
+	Syntax s(DialectDsp);
+	with(s, "1 2 let | a b | a b +\n");
+	BracketMatch m = s.match_bracket(8); /* before the opening | */
+	CHECK_EQ(m.first, 8);
+	CHECK_EQ(m.second, 14);
+	m = s.match_bracket(15); /* after the closing | */
+	CHECK_EQ(m.first, 8);
+	CHECK_EQ(m.second, 14);
+	CHECK(!s.match_bracket(9).valid());  /* after the opener */
+	CHECK(!s.match_bracket(14).valid()); /* before the closer */
+	with(s, "1 2 let | a b\n");
+	CHECK(!s.match_bracket(8).valid());
+	with(s, "1 | 2\n"); /* a pipe outside a binding */
+	CHECK(!s.match_bracket(2).valid());
 }
 
 TEST(indent_rules_joy) {

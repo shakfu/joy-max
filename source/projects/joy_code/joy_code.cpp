@@ -449,6 +449,13 @@ static void reset_text(t_joy_code *x, const std::string &text) {
 	st.blinking = false;
 }
 
+/* A .joy or .dsp file sets @dialect; other extensions keep it. */
+static void dialect_from_path(t_joy_code *x, const std::string &path) {
+	joy_code::Dialect d;
+	if (joy_code::dialect_for_path(path, &d) && d != x->st->syntax.dialect())
+		object_attr_setsym(x, gensym("dialect"), gensym(joy_code::dialect_name(d)));
+}
+
 /* Reads @file into the editor; on failure the document is unchanged. */
 static bool load_file(t_joy_code *x) {
 	const std::string path = resolve(x->file);
@@ -458,6 +465,7 @@ static bool load_file(t_joy_code *x) {
 		return false;
 	}
 	reset_text(x, text);
+	dialect_from_path(x, path);
 	return true;
 }
 
@@ -500,6 +508,7 @@ void jc::menu_load(t_joy_code *x) {
 		return;
 	}
 	reset_text(x, text);
+	dialect_from_path(x, path);
 	x->st->write_pending = false;
 	set_dirty(x);
 	set_file_quiet(x, path);

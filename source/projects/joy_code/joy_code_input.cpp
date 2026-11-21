@@ -470,7 +470,9 @@ void jc::mousewheel(t_joy_code *x, t_object *patcherview, t_pt pt, long modifier
 /* ---- Finder drops ---- */
 
 long jc::acceptsdrag(t_joy_code *x, t_object *drag, t_object *view) {
-	if (!x->st || x->readonly || jdrag_itemcount(drag) < 1)
+	/* DSP has no string literal to hold a path. */
+	if (!x->st || x->readonly || jdrag_itemcount(drag) < 1 ||
+	    x->st->syntax.dialect() == joy_code::DialectDsp)
 		return 0;
 	const char *s = jdrag_getitemstring(drag, 0, 0, 0);
 	struct stat sb;

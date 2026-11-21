@@ -36,7 +36,7 @@ in1 2000 0.707 svflp     -- SVF lowpass filter on input signal
 
 ### joy_code
 
-In-patch editor with tree-sitter highlighting, for `joy`, `joy~` and `dsp_graph~`. `@dialect` picks the grammar: `joy` (statements end with `.`) or `dsp` (the RPN language below, one `def` per line). Each evaluation sends `code <text>` with newlines and comments intact.
+In-patch editor with tree-sitter highlighting, for `joy`, `joy~` and `dsp_graph~`. `@dialect` picks the grammar: `joy` (statements end with `.`) or `dsp` (the RPN language below, one `def` per line). Opening a `.joy` or `.dsp` file sets it. Each evaluation sends `code <text>` with newlines and comments intact.
 
 | Keys | Sends |
 |------|-------|
@@ -48,8 +48,8 @@ A selection always wins. The status bar shows the stack signature of the builtin
 
 The `code` message:
 
-- `joy`: runs every statement, results kept on the stack. Text after the last `.` runs as if a `.` followed it.
-- `dsp_graph~`, `joy~`: `#` starts a comment anywhere on a line. `def` lines define; the other lines join into one expression, compiled as a message would be (`joy~`: as `perform`). Definitions apply only if every line succeeds.
+- `joy`: runs every statement, results kept on the stack. Text after the last `.` runs as if a `.` followed it. A definition resets the stack, as in Joy.
+- `dsp_graph~`, `joy~`: `#` starts a comment anywhere on a line. `def` lines define; the other lines join into one expression, compiled as a message would be (`joy~`: as `perform`). Definitions apply only if every line succeeds. In `joy~`, a block with no `def` line that fails to compile as DSP runs as Joy, unchanged.
 
 ## DSP Expression Language
 

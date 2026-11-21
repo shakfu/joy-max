@@ -18,7 +18,7 @@ Max SDK (`source/max-sdk-base/c74support/msp-includes/ext_buffer.h`):
 
 Joy: the public `joy.h` has no call to register a C builtin. `joy~` reaches
 Joy internals through `source/projects/joy_core/joy_max_bridge.h` (stack
-inspection, `joy_eval_string_keep`), but a new Joy word needs a hook in Joy.
+inspection, `joy_eval_keep`), but a new Joy word needs a hook in Joy.
 
 ## Levels
 

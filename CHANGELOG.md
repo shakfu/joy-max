@@ -4,9 +4,9 @@
 
 ### Added
 
-- **`joy_code`**: an in-patch editor for `joy`, `joy~` and `dsp_graph~`, ported from `py_code` with its LSP client removed. `@dialect joy` parses with the vendored `tree-sitter-joy`; `@dialect dsp` with a new `tree-sitter-joydsp` grammar (`joy_code/grammars/`). The DSP dialect gets its own grammar because `tree-sitter-joy` reads `let | a b |` as an error and has no line-ended `def`. A Joy unit ends at a top-level `.`, a DSP definition at a newline. Highlight roles and completion come from the interpreter's primitive table (via `joy_code/tools/gen_joy_words.py`) and from libdsp's new `dsp_builtin_name`, not a hand-kept list. A Joy primitive counts as a combinator when its signature quotes a program (`[P]`, `[body]`).
+- **`joy_code`**: an in-patch editor for `joy`, `joy~` and `dsp_graph~`, ported from `py_code` with its LSP client removed. `@dialect joy` parses with the vendored `tree-sitter-joy`; `@dialect dsp` with a new `tree-sitter-joydsp` grammar (`joy_code/grammars/`). The DSP dialect gets its own grammar because `tree-sitter-joy` reads `let | a b |` as an error and has no line-ended `def`. A Joy unit ends at a top-level `.`, a DSP definition at a newline. Highlight roles and completion come from the interpreter's primitive table (via `joy_code/tools/gen_joy_words.py`) and from libdsp's new `dsp_builtin_name`, not a hand-kept list. A Joy primitive counts as a combinator when its signature quotes a program (`[P]`, `[body]`). Opening a `.joy` or `.dsp` file sets `@dialect`. In DSP mode the editor refuses Finder drops, because the dialect has no string literal to hold a path.
 
-- **`code <text>`** message (`joy`, `joy~`, `dsp_graph~`): takes an editor block as one symbol. `joy` runs it with the new `joy_eval_block_keep` (`joy_core/joy_max_bridge.h`). `joy_eval_string_keep` stops at the first `.` and leaves the rest of the text in the scanner's pushback, where the next message reads it first. The DSP objects split the block with libdsp's new `dsp_code_split`. It strips `#` comments anywhere on a line, because the RPN tokenizer has none. The `def` lines go to a copy of the function table, which replaces the original only if every line parses.
+- **`code <text>`** message (`joy`, `joy~`, `dsp_graph~`): takes an editor block as one symbol. The DSP objects split the block with libdsp's new `dsp_code_split`. It strips `#` comments anywhere on a line, because the RPN tokenizer has none. The `def` lines go to a copy of the function table, which replaces the original only if every line parses. In `joy~`, a block with no `def` line that fails to compile as DSP runs as Joy from the raw text, since a `#` may sit inside a Joy string.
 
 - **Named params**: `<number> param <name>` declares a parameter; the `param <name> <value>` message sets it without recompiling, smoothed over 10 ms. The `params` message sends `param <name> <value>` per param out the info outlet, in the same form the inlet accepts. Runtime values survive a recompile when the default text is unchanged. The message is `param`, not `set`, because `set` is a Joy word and `joy~` passes unknown messages to Joy.
 
@@ -103,6 +103,10 @@
 
 ### Fixed
 
+- **Joy text with several statements** (`joy`, `joy~`): only the first `.`-terminated statement ran. The rest stayed in the scanner's pushback and ran ahead of the next message. `joy_eval_string_keep` is replaced by `joy_eval_keep` (`joy_core/joy_max_bridge.h`), which reads to the end of the text and drops the unread rest after an error.
+
+- **Definitions lost at the first collection** (`joy`, `joy~`): a `DEFINE` body was allocated in collected memory, but the collector traces only from the stack and program roots, so it copied the body away. Later calls ran freed nodes: wrong results, or a hang. `[] 100 [ramp] times` with a float-heavy `ramp` left 11 items, not one. Definitions now go below `mem_low`, as in Joy's `repl`, which means a definition resets the stack, as it does in Joy.
+
 - **Use-after-free on graph swap** (`dsp_graph~`, `joy~`): a new expression freed the old graph on the message thread while `perform64` could still be processing it. Both externals now hand graphs over through `dsp_graph_slot`. The audio thread increments an epoch counter before and after each block. The message thread frees a replaced graph once the epoch moves past the block in flight, so it waits at most one block. A plain busy flag starved the message thread when blocks ran back to back (15.8 ms worst case in the stress test, vs 0.04 ms with the epoch). A mutex `trylock` on the audio thread drops a block whenever the lock is contended.
 
 - **SVF with Q <= 0**: `k = 1/q` became inf or negative, so `svfhp` and `svfnotch` output NaN at Q = 0, and a negative Q diverged. Q is now floored at 0.01.
@@ -167,7 +171,7 @@
 
 ### Tests
 
-- `joy_code_tests` (111) joins `make test`: both grammars' highlighting, evaluation spans, indentation, vocabulary, and the editor core carried over from `py_code`. libdsp gains 5 tests (167 -> 172) for `dsp_code_split` and `dsp_builtin_name`; the latter compiles every builtin with its declared input count. `test_joy_lists` covers `joy_eval_block_keep`, including that nothing leaks into the next eval.
+- `joy_code_tests` (112) joins `make test`: both grammars' highlighting, evaluation spans, indentation, vocabulary, and the editor core carried over from `py_code`. libdsp gains 5 tests (167 -> 172) for `dsp_code_split` and `dsp_builtin_name`; the latter compiles every builtin with its declared input count. `test_joy_lists` covers `joy_eval_keep`, including that nothing leaks into the next eval and that a definition survives 1000 uses across collections.
 
 - 54 new tests (113 -> 167), plus `test_joy_lists` (list round trip, `map` on a pushed list, two 1M-sample lists across collections, accepted value types): graph slot hand-off and swap stress (run clean under ASan and TSan), params, header params (lookup, validation, re-declaration, loading), param reset, units, scoping, lexical lookup and shadowing, every new node, noise colour ordering, SVF at Q <= 0, prelude `scale`/`smoothstep`/`pluck`, `example_files_compile`, which loads the shipped `prelude.dsp` and `drums.dsp` together and compiles every definition, Euclidean onset positions and rotation, and drum voice level and decay.
 

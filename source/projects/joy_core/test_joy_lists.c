@@ -33,7 +33,7 @@ static void test_roundtrip_and_map(void)
     CHECK(out[0] == 1.0 && out[1] == -2.5 && out[2] == 4.0);
 
     /* the pushed value is an ordinary list: Joy list words accept it */
-    CHECK(joy_eval_string_keep(ctx, "[0.5 *] map .") == JOY_OK);
+    CHECK(joy_eval_keep(ctx, "[0.5 *] map .") == JOY_OK);
     CHECK(jm_numbers_len(env, env->stck) == 3);
     jm_numbers_read(env, env->stck, out, 3);
     CHECK(out[0] == 0.5 && out[1] == -1.25 && out[2] == 2.0);
@@ -51,7 +51,7 @@ static void test_large_survives_gc(void)
         in[i] = sin(0.001 * i);
     CHECK(jm_push_list(env, in, n));
     CHECK(jm_push_list(env, in, n));          /* second channel */
-    CHECK(joy_eval_string_keep(ctx, "[] 300000 [0 swap cons] times pop .") == JOY_OK);
+    CHECK(joy_eval_keep(ctx, "[] 300000 [0 swap cons] times pop .") == JOY_OK);
     CHECK(joy_gc_count(ctx) > 0);
     double* out = malloc(n * sizeof(double));
     for (int ch = 0; ch < 2; ch++) {
@@ -84,14 +84,14 @@ static void test_numbers_len_types(void)
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         joy_stack_clear(ctx);
-        CHECK(joy_eval_string_keep(ctx, cases[i].src) == JOY_OK);
+        CHECK(joy_eval_keep(ctx, cases[i].src) == JOY_OK);
         long got = jm_numbers_len(env, env->stck);
         if (got != cases[i].len)
             printf("  case %s: got %ld want %ld\n", cases[i].src, got, cases[i].len);
         CHECK(got == cases[i].len);
     }
     joy_stack_clear(ctx);
-    CHECK(joy_eval_string_keep(ctx, "[1 2.5] .") == JOY_OK);
+    CHECK(joy_eval_keep(ctx, "[1 2.5] .") == JOY_OK);
     double out[2];
     jm_numbers_read(env, env->stck, out, 2);
     CHECK(out[0] == 1.0 && out[1] == 2.5);
@@ -109,46 +109,72 @@ static long top_int(pEnv env)
     return (long)nodevalue(env->stck).num;
 }
 
-static void test_block_keep(void)
+static void test_eval_keep(void)
 {
     JoyContext* ctx = new_ctx();
     pEnv env = joy_get_env(ctx);
 
     /* every statement runs; results stay on the stack */
-    CHECK(joy_eval_block_keep(ctx, "1 2 + .\n# comment\n10 4 - .") == JOY_OK);
+    CHECK(joy_eval_keep(ctx, "1 2 + .\n# comment\n10 4 - .") == JOY_OK);
     CHECK(joy_stack_depth(ctx) == 2);
     CHECK(top_int(env) == 6);
 
     /* a definition, then a use of it, in one block */
     joy_stack_clear(ctx);
-    CHECK(joy_eval_block_keep(ctx, "DEFINE sq == dup * .\n7 sq .") == JOY_OK);
+    CHECK(joy_eval_keep(ctx, "DEFINE sq == dup * .\n7 sq .") == JOY_OK);
     CHECK(joy_stack_depth(ctx) == 1);
     CHECK(top_int(env) == 49);
 
+    /* statements share the stack: what `joy` builds from `1 2 + . 10 *` */
+    joy_stack_clear(ctx);
+    CHECK(joy_eval_keep(ctx, "1 2 + . 10 * .") == JOY_OK);
+    CHECK(joy_stack_depth(ctx) == 1);
+    CHECK(top_int(env) == 30);
+
     /* text after the last '.' runs as a statement */
     joy_stack_clear(ctx);
-    CHECK(joy_eval_block_keep(ctx, "2 3 * . 4 5 +") == JOY_OK);
+    CHECK(joy_eval_keep(ctx, "2 3 * . 4 5 +") == JOY_OK);
     CHECK(joy_stack_depth(ctx) == 2);
     CHECK(top_int(env) == 9);
 
     /* nothing is left in the pushback for the next eval */
     joy_stack_clear(ctx);
-    CHECK(joy_eval_string_keep(ctx, "42 .") == JOY_OK);
+    CHECK(joy_eval_keep(ctx, "42 .") == JOY_OK);
     CHECK(joy_stack_depth(ctx) == 1);
     CHECK(top_int(env) == 42);
 
     /* a runtime error drops the rest of the block */
     joy_stack_clear(ctx);
-    CHECK(joy_eval_block_keep(ctx, "pop .\n5 .") != JOY_OK);
+    CHECK(joy_eval_keep(ctx, "pop .\n5 .") != JOY_OK);
     joy_stack_clear(ctx);
-    CHECK(joy_eval_string_keep(ctx, "8 .") == JOY_OK);
+    CHECK(joy_eval_keep(ctx, "8 .") == JOY_OK);
     CHECK(joy_stack_depth(ctx) == 1);
     CHECK(top_int(env) == 8);
 
+    /* A defined body survives collections, in the same block and in a later
+     * one. It was allocated above mem_low, so the first GC lost it. */
+    const char* def = "DEFINE ramp == dup size 50.0 / 1.0 - 0.2 * swons .\n";
+    const char* use = "[] 1000 [ramp] times size .";
+    char both[256];
+    snprintf(both, sizeof both, "%s%s", def, use);
+    joy_stack_clear(ctx);
+    CHECK(joy_eval_keep(ctx, both) == JOY_OK);
+    CHECK(joy_stack_depth(ctx) == 1);
+    CHECK(top_int(env) == 1000);
+    CHECK(joy_eval_keep(ctx, def) == JOY_OK);
+    CHECK(joy_eval_keep(ctx, use) == JOY_OK);
+    CHECK(top_int(env) == 1000);
+
+    /* a definition resets the stack, as in Joy */
+    joy_stack_clear(ctx);
+    CHECK(joy_eval_keep(ctx, "1 2 . DEFINE three == 3 . three") == JOY_OK);
+    CHECK(joy_stack_depth(ctx) == 1);
+    CHECK(top_int(env) == 3);
+
     /* empty and comment-only blocks */
     joy_stack_clear(ctx);
-    CHECK(joy_eval_block_keep(ctx, "") == JOY_OK);
-    CHECK(joy_eval_block_keep(ctx, "# only a comment\n") == JOY_OK);
+    CHECK(joy_eval_keep(ctx, "") == JOY_OK);
+    CHECK(joy_eval_keep(ctx, "# only a comment\n") == JOY_OK);
     CHECK(joy_stack_depth(ctx) == 0);
     joy_destroy(ctx);
 }
@@ -158,7 +184,7 @@ int main(void)
     test_roundtrip_and_map();
     test_large_survives_gc();
     test_numbers_len_types();
-    test_block_keep();
+    test_eval_keep();
     printf("joy_lists tests: %s\n", failed ? "FAILED" : "passed");
     return failed != 0;
 }

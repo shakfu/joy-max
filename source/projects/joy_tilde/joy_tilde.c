@@ -433,7 +433,7 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
     if (x->verbose)
         object_post((t_object*)x, "joy~ eval: %s", code);
 
-    joy_eval_string_keep(x->ctx, code);
+    joy_eval_keep(x->ctx, code);
 }
 
 static void joy_tilde_bang(t_joy_tilde* x)
@@ -609,31 +609,44 @@ static void joy_tilde_status(t_joy_tilde* x)
 
 /* ---------- function definition messages ---------- */
 
-/* perform: DSP compile first, else Joy eval into the sample buffer. */
-static void joy_tilde_perform_text(t_joy_tilde* x, const char* text)
+/* Compiles `text` as DSP and installs it; 0 with `err` set on failure. */
+static int joy_tilde_try_dsp(t_joy_tilde* x, const char* text, char* err)
 {
-    /* save for bang re-evaluation */
-    strncpy(x->perform_code, text, JOY_TILDE_CODE_BUF - 1);
-    x->perform_code[JOY_TILDE_CODE_BUF - 1] = '\0';
-
-    char dsp_err[DSP_ERR_BUF];
     dsp_graph* new_graph = dsp_compile(text, x->sample_rate,
                                        x->vector_size, &x->funcs,
-                                       dsp_err, DSP_ERR_BUF);
-    if (new_graph) {
-        joy_tilde_install(x, new_graph);
-        atomic_store(&x->has_perform, 1);
-        if (x->verbose)
-            object_post((t_object*)x, "perform -> DSP graph (%d nodes)",
-                        new_graph->node_count);
-        return;
-    }
+                                       err, DSP_ERR_BUF);
+    if (!new_graph)
+        return 0;
+    joy_tilde_install(x, new_graph);
+    atomic_store(&x->has_perform, 1);
+    if (x->verbose)
+        object_post((t_object*)x, "perform -> DSP graph (%d nodes)",
+                    new_graph->node_count);
+    return 1;
+}
 
-    /* DSP compile failed -- fall back to Joy eval (buffer mode) */
+static void joy_tilde_save_perform(t_joy_tilde* x, const char* text)
+{
+    strncpy(x->perform_code, text, JOY_TILDE_CODE_BUF - 1);
+    x->perform_code[JOY_TILDE_CODE_BUF - 1] = '\0';
+}
+
+/* DSP compile failed: Joy eval into the sample buffer. */
+static void joy_tilde_joy_fallback(t_joy_tilde* x, const char* text, const char* dsp_err)
+{
     dsp_slot_replace(&x->slot, NULL);
     if (x->verbose)
         object_post((t_object*)x, "perform -> Joy fallback (DSP: %s)", dsp_err);
     joy_tilde_eval_perform(x, text);
+}
+
+/* perform: DSP compile first, else Joy eval into the sample buffer. */
+static void joy_tilde_perform_text(t_joy_tilde* x, const char* text)
+{
+    joy_tilde_save_perform(x, text); /* for bang */
+    char dsp_err[DSP_ERR_BUF];
+    if (!joy_tilde_try_dsp(x, text, dsp_err))
+        joy_tilde_joy_fallback(x, text, dsp_err);
 }
 
 /* An editor block: def lines define DSP functions, the other lines run as perform. */
@@ -660,15 +673,26 @@ static void joy_tilde_code(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
 
     char expr[JOY_TILDE_CODE_BUF], err[JOY_TILDE_ERR_BUF];
     int n = dsp_code_split(&x->funcs, text, expr, JOY_TILDE_CODE_BUF, err, JOY_TILDE_ERR_BUF);
-    if (owned) sysmem_freeptr(owned);
     if (n < 0) {
         object_error((t_object*)x, "code: %s", err);
-        return;
+    } else {
+        if (n > 0 && x->verbose)
+            object_post((t_object*)x, "defined %d function(s)", n);
+        char dsp_err[DSP_ERR_BUF];
+        if (!expr[0]) {
+            /* definitions only */
+        } else if (joy_tilde_try_dsp(x, expr, dsp_err)) {
+            joy_tilde_save_perform(x, expr);
+        } else if (n > 0) {
+            /* a block with def lines is DSP: no Joy fallback */
+            object_error((t_object*)x, "code: %s", dsp_err);
+        } else {
+            /* Joy gets the raw block: '#' may be inside a string */
+            joy_tilde_save_perform(x, text);
+            joy_tilde_joy_fallback(x, text, dsp_err);
+        }
     }
-    if (n > 0 && x->verbose)
-        object_post((t_object*)x, "defined %d function(s)", n);
-    if (expr[0])
-        joy_tilde_perform_text(x, expr);
+    if (owned) sysmem_freeptr(owned);
 }
 
 static void joy_tilde_def(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
@@ -807,7 +831,7 @@ static void joy_tilde_eval_perform(t_joy_tilde* x, const char* code)
     buf[len + 1] = '.';
     buf[len + 2] = '\0';
 
-    JoyResult result = joy_eval_string_keep(x->ctx, buf);
+    JoyResult result = joy_eval_keep(x->ctx, buf);
     if (result != JOY_OK) {
         object_error((t_object*)x, "evaluation failed: %s",
                      joy_result_string(result));
