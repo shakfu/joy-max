@@ -46,6 +46,43 @@ void doc_store_init(TSParser *parser) {
     def_cursor = ts_query_cursor_new();
 }
 
+static int utf8_positions;
+
+void doc_set_utf8_positions(int on) { utf8_positions = on; }
+
+/* UTF-16 code units of the character a UTF-8 lead byte starts; 0 for a
+ * continuation byte */
+static uint32_t utf16_units(unsigned char b) {
+    return (b & 0xC0) == 0x80 ? 0 : b >= 0xF0 ? 2 : 1;
+}
+
+uint32_t doc_client_col(const Document *doc, uint32_t byte, uint32_t column) {
+    uint32_t i, units = 0;
+
+    if (utf8_positions || column > byte || byte > doc->text_len)
+        return column;
+    for (i = byte - column; i < byte; i++)
+        units += utf16_units((unsigned char)doc->text[i]);
+    return units;
+}
+
+/* Byte offset of the client position (row, col), clamped to its line */
+static uint32_t byte_offset(const Document *doc, uint32_t row, uint32_t col) {
+    uint32_t i = 0, units = 0, u;
+
+    while (row > 0 && i < doc->text_len)
+        if (doc->text[i++] == '\n') row--;
+    while (i < doc->text_len && doc->text[i] != '\n') {
+        u = utf8_positions ? 1 : utf16_units((unsigned char)doc->text[i]);
+        if (units + u > col) break;
+        units += u;
+        i++;
+        while (!utf8_positions && i < doc->text_len && (doc->text[i] & 0xC0) == 0x80)
+            i++;
+    }
+    return i;
+}
+
 static void doc_free_defs(Document *doc) {
     for (size_t i = 0; i < doc->defs_len; i++) {
         free(doc->defs[i].name);
@@ -128,9 +165,9 @@ static void doc_extract_defs(Document *doc) {
         TSPoint sp = ts_node_start_point(name_node);
         TSPoint ep = ts_node_end_point(name_node);
         d->start_row = sp.row;
-        d->start_col = sp.column;
+        d->start_col = doc_client_col(doc, ns, sp.column);
         d->end_row = ep.row;
-        d->end_col = ep.column;
+        d->end_col = doc_client_col(doc, ne, ep.column);
 
         /* Extract body text from the full definition node */
         if (!ts_node_is_null(def_node)) {
@@ -232,8 +269,8 @@ char *doc_symbol_at(Document *doc, uint32_t row, uint32_t col) {
     if (!doc || !doc->tree) return NULL;
 
     TSNode root = ts_tree_root_node(doc->tree);
-    TSPoint pt = { row, col };
-    TSNode node = ts_node_named_descendant_for_point_range(root, pt, pt);
+    uint32_t offset = byte_offset(doc, row, col);
+    TSNode node = ts_node_named_descendant_for_byte_range(root, offset, offset);
     if (ts_node_is_null(node)) return NULL;
 
     const char *type = ts_node_type(node);
@@ -254,14 +291,7 @@ char *doc_symbol_at(Document *doc, uint32_t row, uint32_t col) {
 char *doc_word_at(Document *doc, uint32_t row, uint32_t col) {
     if (!doc || !doc->text) return NULL;
 
-    /* Find the byte offset of (row, col) */
-    uint32_t cur_row = 0, offset = 0;
-    while (cur_row < row && offset < doc->text_len) {
-        if (doc->text[offset] == '\n') cur_row++;
-        offset++;
-    }
-    offset += col;
-    if (offset > doc->text_len) offset = (uint32_t)doc->text_len;
+    uint32_t offset = byte_offset(doc, row, col);
 
     /* Scan backwards to find word start */
     uint32_t start = offset;

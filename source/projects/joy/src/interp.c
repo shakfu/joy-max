@@ -344,10 +344,9 @@ start:
         switch (nodetype(p)) {
         case ILLEGAL_:
         case COPIED_:
-            /* A stale index after GC: count it, so the exit status shows it */
-            env->error.count++;
-            fflush(stdout);
-            fputs("exec_term: attempting to execute bad node\n", stderr);
+            /* A stale index after GC: an error, so the exit status shows it */
+            joy_report_error(env, JOY_ERROR_RUNTIME,
+                             "exec_term: attempting to execute bad node\n");
 #ifdef TRACEGC
             printnode(env, p);
 #endif

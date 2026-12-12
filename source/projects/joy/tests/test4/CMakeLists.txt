@@ -45,6 +45,7 @@ joy_crash_test(forget)
 joy_crash_test(utils1)
 joy_crash_test(utils2)
 joy_crash_test(errors)
+joy_crash_test(caret)
 
 # Parallel combinator tests. Without JOY_PARALLEL they check the sequential
 # fallback; run_test.sh makes a false assertion fail the test.

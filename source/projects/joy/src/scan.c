@@ -5,7 +5,7 @@
  *  date    : 10/11/24
  */
 #include "globals.h"
-#include <stdarg.h>
+#include <errno.h>
 
 static struct keys {
     char* name;
@@ -35,7 +35,6 @@ static struct keys {
  *   env->scanner.startpos    - position of token start
  *   env->scanner.endpos      - position of token end
  */
-static int stderr_printf_count(const char *fmt, ...);
 #ifdef ALLOW_SYSTEM_CALLS
 static int command_is_safe(const char *cmd);
 #endif
@@ -45,10 +44,13 @@ static int command_is_safe(const char *cmd);
  */
 int getch(pEnv env)
 {
-    int ch;
+    int ch, floor;
 
 again:
-    if (vec_size(env->pushback) > env->scanner.endpush)
+    floor = env->scanner.endpush;
+    if (env->scanner.ilevel >= 0 && env->scanner.infile[env->scanner.ilevel].push > floor)
+        floor = env->scanner.infile[env->scanner.ilevel].push;
+    if (vec_size(env->pushback) > floor)
         return vec_pop(env->pushback);
     if (env->scanner.endmode == EVAL_STRING
         && env->scanner.ilevel == env->scanner.endlevel)
@@ -94,7 +96,7 @@ again:
                 (void)command;
 #endif
             } else {
-                stderr_printf_count("warning: rejected unsafe shell command\n");
+                joy_warning(env, "warning: rejected unsafe shell command\n");
             }
         }
 #endif
@@ -126,32 +128,15 @@ void ungetch(pEnv env, int ch)
     vec_push(env->pushback, ch);
 }
 
-/*
- * error prints a message in case of an error.
- */
-static int stderr_printf_count(const char *fmt, ...)
+/* Terminal columns of s[0..n): one per code point, so wide characters
+ * (CJK, emoji) still put the caret one column left each */
+static int columns(const char* s, size_t n)
 {
-    va_list ap;
-    va_start(ap, fmt);
-    va_list ap_copy;
-    va_copy(ap_copy, ap);
-    int needed = vsnprintf(NULL, 0, fmt, ap_copy);
-    va_end(ap_copy);
-    if (needed < 0) {
-        va_end(ap);
-        return 0;
-    }
-    size_t bufsize = (size_t)needed + 1;
-    char *buffer = malloc(bufsize);
-    if (!buffer) {
-        va_end(ap);
-        return 0;
-    }
-    vsnprintf(buffer, bufsize, fmt, ap);
-    va_end(ap);
-    fwrite(buffer, 1, bufsize - 1, stderr);
-    free(buffer);
-    return needed;
+    int c = 0;
+
+    while (n--)
+        c += (*s++ & 0xC0) != 0x80;
+    return c;
 }
 
 /*
@@ -161,8 +146,9 @@ void error(pEnv env, char* str)
 {
     EnvScanner* scan = &env->scanner;
     const char* fmt = "%s:%d:%.*s\n%*s^\n%*s%s\n";
-    int leng = snprintf(NULL, 0, "%s:%d:%.*s", scan->srcfilename,
-                        scan->linenum, scan->linepos, scan->linebuf) - 1;
+    int leng = columns(scan->srcfilename, strlen(scan->srcfilename))
+               + snprintf(NULL, 0, ":%d:", scan->linenum)
+               + columns(scan->linebuf, scan->linepos) - 1;
     int size = snprintf(NULL, 0, fmt, scan->srcfilename, scan->linenum,
                         scan->linepos, scan->linebuf, leng, "", leng, "", str);
     char* msg = malloc(size + 1);
@@ -205,6 +191,8 @@ static void redirect(pEnv env, char* str, int j, FILE* fp)
         execerror(env, "fewer include files", "include");
     env->scanner.infile[++env->scanner.ilevel].fp = env->scanner.srcfile = fp; /* use new file pointer */
     env->scanner.infile[env->scanner.ilevel].line = env->scanner.linenum = 1;  /* start with line 1 */
+    /* Input already pushed back is read after this file */
+    env->scanner.infile[env->scanner.ilevel].push = vec_size(env->pushback);
     strncpy(env->scanner.srcfilename = env->scanner.infile[env->scanner.ilevel].name, str, FILENAMEMAX);
 }
 
@@ -520,7 +508,7 @@ static int parse_interpolated_string(pEnv env)
 static int my_getsym(pEnv env, int ch)
 {
     static char *exclude = "\"#'().;[]{}", *include = "-=_";
-    char* ptr;
+    char *ptr, *end;
     int i, sign, type;
 
     vec_setsize(env->string, 0);
@@ -642,16 +630,20 @@ start:
                 env->dbl = strtod(&vec_at(env->string, 0), &ptr);
                 env->scanner.sym = FLOAT_;
             } else {
-                if (sign == '-')
-                    env->num = strtoll(&vec_at(env->string, 1), &ptr, 0);
-                else
-                    env->num = strtoll(&vec_at(env->string, 0), &ptr, 0);
-                if (env->num == MAXINT_) {
+                /* ERANGE, not num == MAXINT_: maxint itself is a valid literal. */
+                errno = 0;
+                env->num = strtoll(&vec_at(env->string, 0), &ptr, 0);
+                /* `1e3` is a float; strtoll stops at the `e`. */
+                end = ptr;
+                if (*ptr == 'e' || *ptr == 'E')
+                    env->dbl = strtod(&vec_at(env->string, 0), &end);
+                if (end > ptr) {
+                    ptr = end;
+                    env->scanner.sym = FLOAT_;
+                } else if (errno == ERANGE) {
                     env->dbl = strtod(&vec_at(env->string, 0), &ptr);
                     env->scanner.sym = FLOAT_;
                 } else {
-                    if (sign == '-')
-                        env->num = -env->num;
                     env->scanner.sym = INTEGER_;
                 }
             }

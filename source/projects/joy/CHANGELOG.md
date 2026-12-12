@@ -8,6 +8,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `JOY_WARNING` result code. Warnings now go to `on_error` with it: overwriting a builtin, an empty compound definition, a rejected shell command, a failed session write. Before, they went to stderr. A warning does not change the eval result or the exit status. A code over a separate `on_warning` callback, because a new callback changes the `JoyIO` layout.
+
+- `joy-lsp` negotiates `positionEncoding` (LSP 3.17). It uses `utf-8` when the client offers it, else the default `utf-16`. Before, columns were bytes in both directions, so every position after a non-ASCII character on its line was wrong in UTF-16 clients.
+
+### Fixed
+
+- **`include` from pushed-back input read the file too late.** Unread pushback was read before the included file. Embedded strings read the file only after the rest of the string. In the REPL the file was never read, since each line ends with the pushback empty. Each include level now reads pushback only above the depth at which it was opened. A runtime error in the REPL also closes the files its line included; otherwise the next line was split around the rest of the file.
+
+- **Output callbacks lost bytes.** `fwrite` to `stdout` stopped at the first NUL under `write_string`; a NUL now goes to `write_char`. Each output builtin checked only one callback, so with just `write_string` set `putch` wrote to the real stdout, and with just `write_char` set `putchars`, `put` and `fwrite` did. Either callback alone now receives all output. Splitting at NUL over a length-taking callback, which would change `JoyIO`.
+
+- The syntax-error caret counts code points, not bytes; it was one column right per extra UTF-8 byte on the line. Wide characters still shift it. The `on_error` column stays a byte offset, now documented in `joy.h`.
+
+- A bad node in `exec_term` is reported through `on_error` as `JOY_ERROR_RUNTIME`; it wrote to stderr.
+
+- `make test` passes `-DRUN_TESTS=ON`. A build directory configured in Release kept `RUN_TESTS=OFF` in its cache, and ctest found no tests.
+
+## [1.46]
+
+### Added
+
 - `doc/dev/memory-rules.md`: the rules C code must follow to keep node indices, strings, dictionaries and runtime bindings valid across collections.
 
 - `-DJOY_GC_STRESS=ON` collects at every allocation. A plain test only catches a GC bug when a collection happens to land in the right place; a test written to sweep the heap passed on the unfixed code.
@@ -34,6 +54,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `examples/compiled` builds with `compile-to-file` instead of `tools/joy2c.py`.
 
+- **linenoise updated** from upstream `06552a1` to `16c6c78` (`ext/linenoise/VERSION`). The REPL gains bracketed paste (a pasted multi-line `DEFINE` is one entry, and history keeps it), completion of the word at the cursor, and no fixed 4 KB line limit. `tools/sync_linenoise.sh` repeats the update from a linenoise checkout.
+
+- **REPL runs every statement on a line.** It stopped at the first `.` and left the rest queued, to run later behind the next line's input; `DEFINE a == 7. a .` printed nothing after the definition. Each line now gets a sentinel ` . `, and a `.` read with the pushback buffer empty ends the line. Checking only for an empty buffer would block on stdin when blanks or a comment follow the last `.`. An error now discards the rest of its line.
+
+- Ctrl-C in the REPL discards the line instead of exiting; Ctrl-D still exits.
+
+- The REPL highlighting theme is selectable with `JOY_THEME`; the default is now `one-dark` (was linenoise's `monokai`). An unknown name lists the themes.
+
+- `joy` exits with status 1 if any runtime or syntax error was reported.
+
+- CI runs on push and pull request, runs tests in Release, and adds `JOY_SESSION`, `JOY_BLAS`, `JOY_PARALLEL` (allowed to fail) and `joy-lsp` ASan jobs.
+
+- 62 previously unregistered test2 files, the parallel tests (through the assertion runner) and the session scripts run under ctest.
+
+- The grammar builds from `tree-sitter-joy/src`; the copy in `ext/tree-sitter-joy` is removed. A regenerated parser used to be ignored until copied.
+
 ### Removed
 
 - The build-time output targets in `tests/test2` and `tests/test4`. They wrote `.out` files to the build directory that nothing read.
@@ -41,6 +77,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `tools/joy2c.py`. `compile-to-file` replaces it; 20 of its name mappings pointed at C symbols that do not exist.
 
 ### Fixed
+
+- **The tree-sitter grammar disagreed with `scan.c`**, so `joy-lsp` and REPL highlighting reported errors in valid code. It now accepts exponent floats, hex integers, decimal and unknown escapes, dictionary literals, `END` and an implicit end before a library keyword, `MODULE name`, `$` mid-line, and symbols with any character `scan.c` allows. Block comments no longer nest, matching `scan.c`. Of the 320 `.joy` files in `lib/`, `tests/` and `examples/`, 5 still fail to parse: stdin data, embedded Lisp and deliberate syntax errors.
+
+- **`maxint` and `-maxint - 1` could not be written as integer literals.** `strtoll` saturates on overflow, and the scanner took any result equal to `maxint` as overflow, so `9223372036854775807` read as a float. A negative literal was parsed without its sign and negated, so the minimum also overflowed. Overflow is now detected with `ERANGE`.
+
+- **`1e3` read as `1` and the symbol `e3`.** `strtoll` stopped at the `e`, and `undeferror` is off by default, so `1e30 .` printed `1` without an error. A float literal needed a point: `1.0e3`.
+
+- **`fread` and `undefs` wrote into the freed arena after a collection.** `fread` stored each new node with `DMP1 = INTEGER_NEWNODE(...)`; C does not order the target address before the call, so the store could go to the old arena, and `fread` returned `[]`. `undefs` held a pointer into the arena across allocations and crashed. Found by running the whole suite under `JOY_GC_STRESS`; the `gc-stress` CI job now runs every test2 and parallel test except the two slow ones.
+
+- **NaN printed as `-nan` or `nan` depending on how it was computed.** IEEE 754 leaves the sign of a NaN result unspecified. On x86, `inf inf -` at run time sets it; glibc prints it, macOS does not. A compiled program could print `nan` where the interpreter printed `-nan`. Every NaN now prints as `nan`.
 
 - **An embedded context's vectors were freed by the shared GC.** Each `joy_create` context had its own GC heap for some strings, while `kvec` buffers and builtins used the shared default heap. That heap did not scan the context's `Env`, which is `calloc`'d, so a collection freed `pushback`, `symtab` and others, and the next eval crashed. Each heap also freed blocks referenced only from the other. All contexts now use the shared heap, each `Env` and its node arenas are a root, and `joy_destroy` removes it. One heap was chosen over rooting two: each would need the other's blocks as roots.
 
@@ -161,23 +207,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Executing a bad node (a stale index after GC) counts as an error, and `run_test.sh` fails on it even with `ALLOW_ERRORS`. Before, such corruption printed a warning and the test passed.
 
-### Changed
-
-- **linenoise updated** from upstream `06552a1` to `16c6c78` (`ext/linenoise/VERSION`). The REPL gains bracketed paste (a pasted multi-line `DEFINE` is one entry, and history keeps it), completion of the word at the cursor, and no fixed 4 KB line limit. `tools/sync_linenoise.sh` repeats the update from a linenoise checkout.
-
-- **REPL runs every statement on a line.** It stopped at the first `.` and left the rest queued, to run later behind the next line's input; `DEFINE a == 7. a .` printed nothing after the definition. Each line now gets a sentinel ` . `, and a `.` read with the pushback buffer empty ends the line. Checking only for an empty buffer would block on stdin when blanks or a comment follow the last `.`. An error now discards the rest of its line.
-
-- Ctrl-C in the REPL discards the line instead of exiting; Ctrl-D still exits.
-
-- The REPL highlighting theme is selectable with `JOY_THEME`; the default is now `one-dark` (was linenoise's `monokai`). An unknown name lists the themes.
-
-- `joy` exits with status 1 if any runtime or syntax error was reported.
-
-- CI runs on push and pull request, runs tests in Release, and adds `JOY_SESSION`, `JOY_BLAS`, `JOY_PARALLEL` (allowed to fail) and `joy-lsp` ASan jobs.
-
-- 62 previously unregistered test2 files, the parallel tests (through the assertion runner) and the session scripts run under ctest.
-
-### [1.45]
+## [1.45]
 
 ### Added
 
@@ -206,7 +236,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-### [1.44]
+## [1.44]
 
 ### Added
 
@@ -472,7 +502,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-### [1.43]
+## [1.43]
 
 ### Added
 
@@ -495,7 +525,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-### [1.42]
+## [1.42]
 
 ### Added
 
@@ -541,7 +571,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-### [1.41]
+## [1.41]
 
 ### Added
 
@@ -605,7 +635,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-### [1.40]
+## [1.40]
 
 ### Added
 
@@ -675,7 +705,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-### [1.39]
+## [1.39]
 
 ### Added
 
@@ -724,7 +754,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-### [1.38]
+## [1.38]
 
 ### Added
 
@@ -773,6 +803,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `TEST_MALLOC_RETURN` define - Portable malloc return value checking (replaces `_MSC_VER` guards)
 
 - `ALLOW_SYSTEM_CALLS` define - Explicit control over system() call availability
+
+- `tests/parallel_stress.joy` - 16 stress tests for parallel execution (up to 100,000 iterations)
+
+- `tests/parallel_benchmark.joy` - Joy benchmark comparing `pmap` vs `map` (CPU time)
+
+- `tests/parallel_benchmark.sh` - Shell benchmark measuring wall clock time
+
+- `doc/parallel_fixes.md` - Technical documentation of parallel execution fixes
+
+- `doc/parallel_performance.md` - Performance guide documenting when `pmap` is faster than `map`
 
 ### Changed
 
@@ -840,18 +880,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Stack overflow in `copy_body_from_parent`** - Converted recursive traversal to iteration in `src/interp.c`, completing the pattern across all copy functions
 
 - **All combinators now work in parallel** - `times`, `while`, `step`, `linrec`, `binrec`, `genrec`, `primrec`, `tailrec`, `condlinrec`, `condnestrec`, `treestep`, `treerec`, `treegenrec` all verified working in `pmap`/`pfork`
-
-### Added
-
-- `tests/parallel_stress.joy` - 16 stress tests for parallel execution (up to 100,000 iterations)
-
-- `tests/parallel_benchmark.joy` - Joy benchmark comparing `pmap` vs `map` (CPU time)
-
-- `tests/parallel_benchmark.sh` - Shell benchmark measuring wall clock time
-
-- `doc/parallel_fixes.md` - Technical documentation of parallel execution fixes
-
-- `doc/parallel_performance.md` - Performance guide documenting when `pmap` is faster than `map`
 
 ### Upstream Sync
 

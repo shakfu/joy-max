@@ -361,8 +361,8 @@ void session_persist_symbol(pEnv env, const char* name, Index body)
     sqlite3_bind_int64(s->insert_symbol, 5, now);
 
     if (sqlite3_step(s->insert_symbol) != SQLITE_DONE) {
-        fprintf(stderr, "session: failed to persist '%s': %s\n",
-                name, sqlite3_errmsg(s->db));
+        joy_warning(env, "session: failed to persist '%s': %s\n",
+                    name, sqlite3_errmsg(s->db));
     }
 
     free(serialized);

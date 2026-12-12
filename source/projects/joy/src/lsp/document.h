@@ -48,7 +48,16 @@ void doc_close(const char *uri);
 /* Look up a document by URI. Returns NULL if not found. */
 Document *doc_get(const char *uri);
 
-/* Get the symbol text at a given position (row, col).
+/* Count columns in UTF-8 bytes, if on, else in UTF-16 code units, the LSP
+ * default. Set by initialize, before any document opens. */
+void doc_set_utf8_positions(int on);
+
+/* The client column of a tree-sitter point: byte is its offset in the text,
+ * column its byte column. */
+uint32_t doc_client_col(const Document *doc, uint32_t byte, uint32_t column);
+
+/* Columns below are client columns.
+ * Get the symbol text at a given position (row, col).
  * Returns a malloc'd string, or NULL. */
 char *doc_symbol_at(Document *doc, uint32_t row, uint32_t col);
 

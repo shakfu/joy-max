@@ -423,6 +423,7 @@ typedef struct EnvScanner {
     struct {
         FILE* fp;
         int line;
+        int push; /* pushback below this belongs to the outer levels */
         char name[FILENAMEMAX + 1];
     } infile[INPSTACKMAX];                /* include file stack */
     int ilevel;                           /* index in infile stack (-1 = empty) */
@@ -731,6 +732,7 @@ void joy_puts(pEnv env, const char* s);
 void joy_printf(pEnv env, const char* fmt, ...);
 void joy_flush(pEnv env);
 void joy_report_error(pEnv env, int code, const char* msg);
+void joy_warning(pEnv env, const char* fmt, ...);
 #ifdef JOY_SESSION
 /* session.c - persistent session operations */
 void session_persist_symbol(pEnv env, const char* name, Index body);

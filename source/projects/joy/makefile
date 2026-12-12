@@ -23,7 +23,7 @@ clean:
 	@rm -rf $(BUILD_DIR)
 
 test:
-	@cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Debug
+	@cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Debug -DRUN_TESTS=ON
 	@cmake --build $(BUILD_DIR)
 	@cd $(BUILD_DIR) && ctest --output-on-failure
 

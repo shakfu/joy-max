@@ -82,12 +82,30 @@ static void publish_diagnostics(Document *doc) {
 
 /* ---------- handlers ---------- */
 
-static JsonValue *handle_initialize(const JsonValue *params) {
-    (void)params;
+/* UTF-8 positions if the client offers them, else the UTF-16 default */
+static const char *choose_position_encoding(const JsonValue *params) {
+    const JsonValue *caps = json_object_get(params, "capabilities");
+    const JsonValue *encs = json_object_get(json_object_get(caps, "general"),
+                                            "positionEncodings");
 
+    if (encs && encs->type == JSON_ARRAY)
+        for (size_t i = 0; i < encs->u.array.len; i++) {
+            const JsonValue *e = encs->u.array.items[i];
+            if (e && e->type == JSON_STRING && strcmp(e->u.string, "utf-8") == 0) {
+                doc_set_utf8_positions(1);
+                return "utf-8";
+            }
+        }
+    doc_set_utf8_positions(0);
+    return "utf-16";
+}
+
+static JsonValue *handle_initialize(const JsonValue *params) {
     JsonValue *result = json_object();
 
     JsonValue *caps = json_object();
+    json_object_set(caps, "positionEncoding",
+                    json_string(choose_position_encoding(params)));
 
     /* Text document sync: full */
     JsonValue *text_sync = json_object();

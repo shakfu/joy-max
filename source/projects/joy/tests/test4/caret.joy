@@ -1,0 +1,2 @@
+(* The caret counts characters, not bytes *)
+"ééé" [1 . 2] .

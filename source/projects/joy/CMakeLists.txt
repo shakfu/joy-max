@@ -4,7 +4,11 @@
 #   date    : 02/18/25
 #
 cmake_minimum_required(VERSION 3.28)
-project(Joy VERSION 1.0 LANGUAGES C)
+foreach(part MAJOR MINOR PATCH)
+  file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/include/joy/joy.h line REGEX "^#define JOY_VERSION_${part} ")
+  string(REGEX REPLACE ".* ([0-9]+)$" "\\1" JOY_VERSION_${part} "${line}")
+endforeach()
+project(Joy VERSION ${JOY_VERSION_MAJOR}.${JOY_VERSION_MINOR}.${JOY_VERSION_PATCH} LANGUAGES C)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
@@ -144,12 +148,12 @@ endif()
 
 # Tree-sitter-joy grammar
 add_library(tree-sitter-joy STATIC
-  ext/tree-sitter-joy/parser.c
-  ext/tree-sitter-joy/scanner.c
+  tree-sitter-joy/src/parser.c
+  tree-sitter-joy/src/scanner.c
 )
 target_include_directories(tree-sitter-joy PUBLIC
   ext/tree-sitter/include
-  ext/tree-sitter-joy
+  tree-sitter-joy/src
 )
 target_link_libraries(tree-sitter-joy PUBLIC tree-sitter)
 if(NOT MSVC)

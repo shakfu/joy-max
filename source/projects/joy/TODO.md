@@ -6,30 +6,7 @@
 
 ## Medium
 
-- [ ] **include in joy_eval_string** - An included file is read after the rest of the string: the string is in the pushback, which `getch` reads first. Documented in `joy.h`; `joy_load_stdlib` and `joy_eval_file` are not affected.
-
-- [x] **let scope is dynamic** - `let`, `match` and `cases` bindings overwrote the global symbol table entry until the body returned (`symbol.c:251`, `combinators.c:404`). Called definitions saw them: with `DEFINE ff == vv 1 +.`, `5 [vv] [ff] let` gave 6. A quotation that escaped the body lost the binding: `5 [vv] [[vv]] let i` pushed nothing, since `undeferror` is off by default (`interp.c:359`). Done: all three now substitute values into the body (lexical scope); see `doc/dev/lexical-let.md`.
-
-- [ ] **Warnings bypass on_error** - `warning: overwriting inbuilt` and `warning: empty compound definition` (`symbol.c:133, 198`), the shell-command warning (`scan.c:97`) and `exec_term`'s bad-node message (`interp.c:349`) write to stderr directly.
-
-- [ ] **Binary output through write_string** - `write_string` takes a C string, so `fwrite` to `stdout` under a callback stops at the first NUL byte (`iolib.c` `joy_fwrite`). A length-taking callback would fix it; it changes `JoyIO`.
-
-- [ ] **LSP positions** - Columns are bytes, sent and received unchanged (`diagnostics.c:29`, `document.c:131, 242`). There is no `positionEncoding` negotiation, so non-ASCII lines are off.
-
-- [ ] **Tree-sitter grammar** - Diverges from `scan.c`:
-  - Unknown escapes: `scan.c` keeps the character; the grammar gives ERROR.
-
-  - Numeric escapes: `scan.c` reads 3 decimal digits; the grammar expects 1-3 octal.
-
-  - `1.5e3`: `scan.c` reads a float; the grammar reads float then symbol `e3`. Neither accepts `1e3`.
-
-  - Hex integers: `scan.c` accepts them (`strtoll` base 0); the grammar does not.
-
-  - `END` ends a definition in `scan.c:17`; the grammar reports MISSING ".".
-
-  - `[IN]`: the grammar accepts it; the runtime rejects it.
-
-- [ ] **Tree-sitter vendoring** - `tree-sitter-joy/src` and `ext/tree-sitter-joy` are identical copies. `CMakeLists.txt:146` builds only `ext/`, so a regenerated grammar is not used until copied.
+- [ ] **Tree-sitter grammar** - `[IN]`: the grammar accepts it; the runtime rejects it. The corpus tests (`tree-sitter test` in `tree-sitter-joy/`) do not run under ctest: they need the tree-sitter CLI.
 
 - [ ] **CI lint** - The `lint` job in `.github/workflows/cmake.yml` cannot fail: `|| echo`, `continue-on-error`, and stderr to `/dev/null`. It checks only the first 20 files. There is no `.clang-format`, and `src/` does not pass the default style (374 diagnostics in `compiler.c` alone), so making it blocking needs a style file and a reformat. `ext/` and the generated parsers should be excluded.
 
@@ -68,7 +45,11 @@
 
 ## Low
 
-- [ ] **GC stress runtime** - Under `-DJOY_GC_STRESS=ON`, `test2_dict_gc` takes 900 s and `parallel_semantics` 250 s; everything else finishes in seconds. A CI stress job would need a longer timeout or to skip both.
+- [ ] **sql writes** - `sql` (`session.c`) passes any statement to SQLite, writes and `DROP` included; its doc says "query". `sqlite3_stmt_readonly` would reject writes.
+
+- [ ] **Sessions on MSVC** - `session.c` uses `open_memstream` and `fmemopen`, which MSVC lacks. `JOY_SESSION` is not guarded for MSVC, and CI builds sessions only on Ubuntu.
+
+- [ ] **GC stress runtime** - Under `-DJOY_GC_STRESS=ON`, `test2_dict_gc` takes 900 s and `parallel_semantics` 250 s; everything else finishes in seconds. The `gc-stress` CI job skips both.
 
 - [ ] **Compare** - Orders `FILE_`/`DICT_` pointers with `<` (`builtin_macros.h:280-289`). UB by C11 6.5.8p5, benign on flat-memory targets; compare via `uintptr_t`.
 

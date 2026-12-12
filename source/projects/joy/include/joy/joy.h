@@ -19,14 +19,20 @@ extern "C" {
 /*
  * Version information
  */
+/* Single source of the version: CMakeLists.txt reads these three lines. */
 #define JOY_VERSION_MAJOR 1
-#define JOY_VERSION_MINOR 0
+#define JOY_VERSION_MINOR 46
 #define JOY_VERSION_PATCH 0
-#define JOY_VERSION_STRING "1.0.0"
+#define JOY_VERSION_STR_(x) #x
+#define JOY_VERSION_XSTR_(x) JOY_VERSION_STR_(x)
+#define JOY_VERSION_STRING                                                      \
+    JOY_VERSION_XSTR_(JOY_VERSION_MAJOR) "." JOY_VERSION_XSTR_(JOY_VERSION_MINOR) \
+    "." JOY_VERSION_XSTR_(JOY_VERSION_PATCH)
 
 /*
  * Result codes returned by Joy API functions, and passed to on_error.
- * JOY_ERROR_ABORT comes from the `abort` builtin.
+ * JOY_ERROR_ABORT comes from the `abort` builtin. JOY_WARNING is passed to
+ * on_error only: a warning neither stops evaluation nor changes its result.
  */
 typedef enum JoyResult {
     JOY_OK = 0,                    /* Success */
@@ -37,7 +43,8 @@ typedef enum JoyResult {
     JOY_ERROR_OUT_OF_MEMORY,       /* Memory allocation failed */
     JOY_ERROR_IO,                  /* I/O error */
     JOY_ERROR_QUIT,                /* Quit was requested */
-    JOY_ERROR_ABORT                /* Abort was requested */
+    JOY_ERROR_ABORT,               /* Abort was requested */
+    JOY_WARNING                    /* Warning, to on_error only */
 } JoyResult;
 
 /*
@@ -47,16 +54,18 @@ typedef struct JoyContext JoyContext;
 
 /*
  * Custom I/O callbacks for redirecting interpreter input/output.
- * All callbacks are optional (may be NULL).
+ * All callbacks are optional (may be NULL). Output to stdout goes to
+ * whichever of write_char and write_string is set. A NUL byte, which only
+ * `fwrite` can output, goes to write_char; with write_string alone it is lost.
  */
 typedef struct JoyIO {
     void* user_data;                                      /* User context passed to callbacks */
     int (*read_char)(void* user_data);                    /* Read a character (return -1 on EOF) */
     void (*write_char)(void* user_data, int ch);          /* Write a character */
     void (*write_string)(void* user_data, const char* s); /* Write a string */
-    void (*on_error)(void* user_data, JoyResult result,   /* Error callback */
-                     const char* message, const char* file,
-                     int line, int column);
+    void (*on_error)(void* user_data, JoyResult result,   /* Error callback; */
+                     const char* message, const char* file, /* column is a */
+                     int line, int column);               /* byte offset */
 } JoyIO;
 
 /*
@@ -78,7 +87,7 @@ typedef struct JoyConfig {
 const char* joy_result_string(JoyResult result);
 
 /*
- * Get the library version string (e.g., "Joy 1.0.0").
+ * Get the library version string (e.g., "Joy 1.46.0").
  */
 const char* joy_version(void);
 
@@ -105,7 +114,7 @@ void joy_destroy(JoyContext* ctx);
  *
  * A call from an I/O callback, during another eval, cannot define: that
  * would reset the statement still running. A file named by `include` is read
- * after the rest of the string; use joy_eval_file to read it in place.
+ * when the statement ends, before the rest of the string.
  *
  * @param ctx  Interpreter context
  * @param source  Joy source code (must end with '.' terminator)

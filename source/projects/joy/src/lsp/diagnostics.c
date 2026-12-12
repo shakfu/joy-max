@@ -15,8 +15,7 @@
 #define SEVERITY_ERROR   1
 #define SEVERITY_WARNING 2
 
-static void collect_errors(TSNode node, const char *text, size_t text_len,
-                           JsonValue *diags) {
+static void collect_errors(TSNode node, const Document *doc, JsonValue *diags) {
     if (ts_node_is_error(node)) {
         JsonValue *diag = json_object();
 
@@ -26,10 +25,12 @@ static void collect_errors(TSNode node, const char *text, size_t text_len,
         JsonValue *range = json_object();
         JsonValue *start = json_object();
         json_object_set(start, "line", json_int(sp.row));
-        json_object_set(start, "character", json_int(sp.column));
+        json_object_set(start, "character",
+                        json_int(doc_client_col(doc, ts_node_start_byte(node), sp.column)));
         JsonValue *end = json_object();
         json_object_set(end, "line", json_int(ep.row));
-        json_object_set(end, "character", json_int(ep.column));
+        json_object_set(end, "character",
+                        json_int(doc_client_col(doc, ts_node_end_byte(node), ep.column)));
         json_object_set(range, "start", start);
         json_object_set(range, "end", end);
         json_object_set(diag, "range", range);
@@ -46,18 +47,19 @@ static void collect_errors(TSNode node, const char *text, size_t text_len,
         JsonValue *diag = json_object();
 
         TSPoint sp = ts_node_start_point(node);
+        uint32_t col = doc_client_col(doc, ts_node_start_byte(node), sp.column);
 
         JsonValue *range = json_object();
         JsonValue *start = json_object();
         json_object_set(start, "line", json_int(sp.row));
-        json_object_set(start, "character", json_int(sp.column));
+        json_object_set(start, "character", json_int(col));
         /* Missing nodes are zero-width */
         json_object_set(range, "start", start);
 
         /* Separate object: json_free would release a shared one twice */
         JsonValue *end = json_object();
         json_object_set(end, "line", json_int(sp.row));
-        json_object_set(end, "character", json_int(sp.column));
+        json_object_set(end, "character", json_int(col));
         json_object_set(range, "end", end);
 
         json_object_set(diag, "range", range);
@@ -78,7 +80,7 @@ static void collect_errors(TSNode node, const char *text, size_t text_len,
     for (uint32_t i = 0; i < count; i++) {
         TSNode child = ts_node_child(node, i);
         if (ts_node_has_error(child) || ts_node_is_missing(child)) {
-            collect_errors(child, text, text_len, diags);
+            collect_errors(child, doc, diags);
         }
     }
 }
@@ -96,7 +98,7 @@ JsonValue *build_diagnostics(Document *doc) {
     if (doc->tree) {
         TSNode root = ts_tree_root_node(doc->tree);
         if (ts_node_has_error(root)) {
-            collect_errors(root, doc->text, doc->text_len, diags);
+            collect_errors(root, doc, diags);
         }
     }
 

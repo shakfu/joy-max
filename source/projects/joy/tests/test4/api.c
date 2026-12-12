@@ -242,6 +242,23 @@ TEST(eval_file)
     joy_destroy(ctx);
 }
 
+/* An included file is read when its statement ends, before the next one */
+TEST(eval_include)
+{
+    const char* path = "api_include.tmp";
+    FILE* fp = fopen(path, "w");
+    ASSERT(fp != NULL);
+    fputs("2 put.\n", fp);
+    fclose(fp);
+
+    JoyContext* ctx = capture_create();
+    ASSERT(ctx != NULL);
+    ASSERT_STR_EQ(eval_output(ctx, "1 put \"api_include.tmp\" include 3 put. 4 put."), "1324");
+    remove(path);
+
+    joy_destroy(ctx);
+}
+
 /* joy_load_stdlib reads the whole library before returning */
 TEST(load_stdlib)
 {
@@ -524,6 +541,40 @@ TEST(output_builtins)
     joy_destroy(ctx);
 }
 
+/* fwrite keeps NUL bytes: write_string gets the text, write_char the NULs */
+TEST(binary_output)
+{
+    JoyContext* ctx = capture_create();
+    ASSERT(ctx != NULL);
+
+    output_pos = 0;
+    ASSERT_EQ(joy_eval_string(ctx, "stdout [65 0 66 0] fwrite pop."), JOY_OK);
+    ASSERT_EQ(output_pos, 4);
+    ASSERT(memcmp(output_buffer, "A\0B\0", 4) == 0);
+
+    joy_destroy(ctx);
+}
+
+/* Either output callback alone receives all output to stdout */
+static void only_output(JoyIO* io, const char* expect)
+{
+    JoyConfig config = { .io = io, .enable_autoput = 0 };
+    JoyContext* ctx = joy_create(&config);
+    ASSERT(ctx != NULL);
+    ASSERT_STR_EQ(eval_output(ctx, "'a putch \"bc\" putchars 1 put "
+                                   "stdout [100] fwrite 'e fputch pop."), expect);
+    joy_destroy(ctx);
+}
+
+TEST(single_output_callback)
+{
+    JoyIO chars = { .write_char = test_write_char };
+    JoyIO strings = { .write_string = test_write_string };
+
+    only_output(&chars, "abc1de");
+    only_output(&strings, "abc1de");
+}
+
 /* Each error class has its own result code, also passed to on_error */
 static JoyResult reported;
 
@@ -558,6 +609,11 @@ TEST(result_codes)
     ASSERT_EQ(reported, JOY_ERROR_SYNTAX);
     ASSERT_EQ(joy_stack_depth(ctx), 2);
     ASSERT_EQ(joy_eval_string(ctx, "3 ."), JOY_OK);
+    /* A warning reaches on_error but does not change the result */
+    reported = JOY_OK;
+    ASSERT_EQ(joy_eval_string(ctx, "DEFINE dup == pop ."), JOY_OK);
+    ASSERT_EQ(reported, JOY_WARNING);
+    ASSERT_STR_EQ(joy_result_string(JOY_WARNING), "Warning");
 
     joy_destroy(ctx);
 }
@@ -587,11 +643,14 @@ int main(void)
     RUN_TEST(definitions_survive_gc);
     RUN_TEST(two_contexts);
     RUN_TEST(eval_file);
+    RUN_TEST(eval_include);
     RUN_TEST(load_stdlib);
     RUN_TEST(nested_eval);
     RUN_TEST(nested_define);
     RUN_TEST(custom_io);
     RUN_TEST(output_builtins);
+    RUN_TEST(binary_output);
+    RUN_TEST(single_output_callback);
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return tests_passed == tests_run ? 0 : 1;

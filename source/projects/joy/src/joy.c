@@ -35,6 +35,7 @@ const char* joy_result_string(JoyResult result)
     case JOY_ERROR_IO:            return "I/O error";
     case JOY_ERROR_QUIT:          return "Quit requested";
     case JOY_ERROR_ABORT:         return "Abort requested";
+    case JOY_WARNING:             return "Warning";
     default:                      return "Unknown error";
     }
 }

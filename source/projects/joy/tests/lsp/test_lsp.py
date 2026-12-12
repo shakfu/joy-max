@@ -151,6 +151,32 @@ def test_reopen_and_ranged_change():
     assert "bb" in json.dumps(reply["result"])  # reopened text, ranged change ignored
 
 
+
+def test_position_encoding():
+    # Columns before foo: UTF-16 units 17, bytes 20 (e-acute is 2 bytes, U+1F600 4)
+    text = "(* \u00e9\U0001F600 *) DEFINE foo == 1.\n(* \u00e9 *) ]"
+    symbols = {"jsonrpc": "2.0", "id": 3, "method": "textDocument/documentSymbol",
+               "params": {"textDocument": {"uri": "file:///t.joy"}}}
+
+    def session(encodings):
+        init = initialize()
+        if encodings:
+            init["params"] = {"capabilities": {"general": {"positionEncodings": encodings}}}
+        code, replies = run(init, did_open(text), symbols, hover_at(4, 18))
+        assert_alive(code, replies)
+        result = {r.get("id"): r.get("result") for r in replies}
+        [[diag]] = diagnostics(replies)
+        return (result[1]["capabilities"]["positionEncoding"],
+                result[3][0]["location"]["range"]["start"]["character"],
+                diag["range"]["start"]["character"], result[4])
+
+    enc, foo, bracket, hover = session(None)
+    assert (enc, foo, bracket) == ("utf-16", 17, 8)
+    assert "foo" in hover["contents"]["value"]
+    enc, foo, bracket, hover = session(["utf-16", "utf-8"])
+    assert (enc, foo, bracket, hover) == ("utf-8", 20, 9, None)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         JOY_LSP = sys.argv[1]

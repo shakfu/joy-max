@@ -81,8 +81,9 @@ static void my_on_error(void* user_data, JoyResult code, const char* msg,
 {
     StringBuffer* buf = (StringBuffer*)user_data;
     char errbuf[512];
-    snprintf(errbuf, sizeof(errbuf), "[ERROR %d at %s:%d:%d] %s",
-             code, filename ? filename : "<string>", line, column, msg);
+    snprintf(errbuf, sizeof(errbuf), "[%s %d at %s:%d:%d] %s",
+             code == JOY_WARNING ? "WARNING" : "ERROR", code,
+             filename ? filename : "<string>", line, column, msg);
     buffer_append_string(buf, errbuf);
 }
 

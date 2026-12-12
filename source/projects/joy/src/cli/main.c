@@ -369,6 +369,8 @@ static void linenoise_repl(pEnv env)
         linenoise_set_highlight_callback(ln_ctx, joy_highlight_callback, NULL);
     }
 
+    int level = env->scanner.ilevel;
+
     for (;;) {
         if ((line = linenoise_read(ln_ctx, "joy> ")) == NULL) {
             /* Ctrl-C discards the line; Ctrl-D (or an error) ends the REPL */
@@ -394,6 +396,13 @@ static void linenoise_repl(pEnv env)
         if (err == ABORT_RETRY) {
             linenoise_free(line);
             vec_setsize(env->pushback, 0); /* drop the rest of the line */
+            /* and the files it included, read below the line's pushback */
+            while (env->scanner.ilevel > level) {
+                fclose(env->scanner.srcfile);
+                env->scanner.srcfile = env->scanner.infile[--env->scanner.ilevel].fp;
+                env->scanner.linenum = env->scanner.infile[env->scanner.ilevel].line;
+                env->scanner.srcfilename = env->scanner.infile[env->scanner.ilevel].name;
+            }
             continue;
         }
 

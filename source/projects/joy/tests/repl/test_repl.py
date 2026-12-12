@@ -159,6 +159,27 @@ def test_theme_is_selectable():
     assert render(b"DEFINE", theme="nord") == "DEFINE:139"
 
 
+def test_include_reads_file_before_rest_of_line():
+    with tempfile.NamedTemporaryFile("w", suffix=".joy", delete=False) as f:
+        f.write("1000 .\n")
+    try:
+        line = b'"%s" include. 7 .\r' % f.name.encode()
+        assert session(line, b"8 .\r") == ["1000", "7", "8"]
+    finally:
+        os.remove(f.name)
+
+
+def test_error_in_include_drops_the_file():
+    with tempfile.NamedTemporaryFile("w", suffix=".joy", delete=False) as f:
+        f.write('"a" 1 + .\n1000 .\n')
+    try:
+        line = b'"%s" include. 7 .\r' % f.name.encode()
+        out = session(line, b"[1 2 3 4 5 6 7 8 9 10 11 12] size .\r")
+        assert out[1:] == ["12"]
+    finally:
+        os.remove(f.name)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         JOY = os.path.abspath(sys.argv[1])

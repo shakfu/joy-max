@@ -36,164 +36,125 @@ int joy_getc(pEnv env, FILE* fp)
 }
 
 /*
- * joy_putchar - write a single character to output.
- * Uses callback if set, otherwise writes to stdout.
+ * Output to stdout goes to whichever callback is set; either one alone
+ * receives all of it. write_string takes a C string, so a NUL byte goes to
+ * write_char, and is lost without it.
  */
+static int to_callback(pEnv env, FILE* fp)
+{
+    return fp == stdout && (env->io.write_string || env->io.write_char);
+}
+
+/* Write len bytes of s, where s[len] is a NUL */
+static void out_bytes(pEnv env, const char* s, size_t len, FILE* fp)
+{
+    size_t i, n;
+
+    if (!to_callback(env, fp)) {
+        fwrite(s, 1, len, fp);
+        return;
+    }
+    if (!env->io.write_string) {
+        for (i = 0; i < len; i++)
+            env->io.write_char(env->io.user_data, (unsigned char)s[i]);
+        return;
+    }
+    for (i = 0; i < len; i += n + 1) {
+        if ((n = strlen(s + i)) > 0)
+            env->io.write_string(env->io.user_data, s + i);
+        if (i + n < len && env->io.write_char)
+            env->io.write_char(env->io.user_data, 0);
+    }
+}
+
+static void out_char(pEnv env, int ch, FILE* fp)
+{
+    char buf[2] = { (char)ch, 0 };
+
+    if (!to_callback(env, fp))
+        putc(ch, fp);
+    else if (env->io.write_char)
+        env->io.write_char(env->io.user_data, ch);
+    else
+        out_bytes(env, buf, 1, fp);
+}
+
+static void out_vprintf(pEnv env, FILE* fp, const char* fmt, va_list ap)
+{
+    va_list ap_copy;
+    int needed;
+    char* buffer;
+
+    va_copy(ap_copy, ap);
+    needed = vsnprintf(NULL, 0, fmt, ap_copy);
+    va_end(ap_copy);
+    if (needed < 0 || !(buffer = malloc((size_t)needed + 1)))
+        return;
+    vsnprintf(buffer, (size_t)needed + 1, fmt, ap);
+    out_bytes(env, buffer, (size_t)needed, fp);
+    free(buffer);
+}
+
 void joy_putchar(pEnv env, int ch)
 {
     PARALLEL_UNSAFE(env);
-    if (env->io.write_char) {
-        env->io.write_char(env->io.user_data, ch);
-    } else {
-        putchar(ch);
-    }
+    out_char(env, ch, stdout);
 }
 
-/*
- * joy_putc - write a single character to a file.
- * Uses callback if fp is stdout and callback is set, otherwise uses putc.
- */
 void joy_putc(pEnv env, int ch, FILE* fp)
 {
     PARALLEL_UNSAFE(env);
-    if (fp == stdout && env->io.write_char) {
-        env->io.write_char(env->io.user_data, ch);
-    } else {
-        putc(ch, fp);
-    }
+    out_char(env, ch, fp);
 }
 
-/*
- * joy_fputs - write a string to a file.
- * Uses callback if fp is stdout and callback is set, otherwise uses fputs.
- */
 void joy_fputs(pEnv env, const char* s, FILE* fp)
 {
     PARALLEL_UNSAFE(env);
-    if (fp == stdout && env->io.write_string) {
-        env->io.write_string(env->io.user_data, s);
-    } else {
-        fputs(s, fp);
-    }
+    out_bytes(env, s, strlen(s), fp);
 }
 
-/*
- * joy_fwrite - write data to a file.
- * Uses callback if fp is stdout and callback is set, otherwise uses fwrite.
- */
-void joy_fwrite(pEnv env, const char* s, size_t len, FILE* fp)
-{
-    PARALLEL_UNSAFE(env);
-    if (fp == stdout && env->io.write_string) {
-        /* For callback, we need a null-terminated string */
-        char* buf = malloc(len + 1);
-        if (buf) {
-            memcpy(buf, s, len);
-            buf[len] = '\0';
-            env->io.write_string(env->io.user_data, buf);
-            free(buf);
-        }
-    } else {
-        fwrite(s, 1, len, fp);
-    }
-}
-
-/*
- * joy_fprintf - formatted output to a file.
- * Uses callback if fp is stdout and callback is set, otherwise uses fprintf.
- */
-void joy_fprintf(pEnv env, FILE* fp, const char* fmt, ...)
-{
-    PARALLEL_UNSAFE(env);
-    va_list ap;
-    va_start(ap, fmt);
-
-    /* First, determine the size needed */
-    va_list ap_copy;
-    va_copy(ap_copy, ap);
-    int needed = vsnprintf(NULL, 0, fmt, ap_copy);
-    va_end(ap_copy);
-
-    if (needed < 0) {
-        va_end(ap);
-        return;
-    }
-
-    /* Allocate buffer and format the string */
-    size_t size = (size_t)needed + 1;
-    char* buffer = malloc(size);
-    if (!buffer) {
-        va_end(ap);
-        return;
-    }
-
-    vsnprintf(buffer, size, fmt, ap);
-    va_end(ap);
-
-    /* Output using callback or stdio */
-    if (fp == stdout && env->io.write_string) {
-        env->io.write_string(env->io.user_data, buffer);
-    } else {
-        fwrite(buffer, 1, size - 1, fp);
-    }
-
-    free(buffer);
-}
-
-/*
- * joy_puts - write a string to output (without trailing newline).
- * Uses callback if set, otherwise writes to stdout.
- */
 void joy_puts(pEnv env, const char* s)
 {
     PARALLEL_UNSAFE(env);
-    if (env->io.write_string) {
-        env->io.write_string(env->io.user_data, s);
-    } else {
-        fputs(s, stdout);
+    out_bytes(env, s, strlen(s), stdout);
+}
+
+/* Write len bytes of s, which may hold NUL bytes */
+void joy_fwrite(pEnv env, const char* s, size_t len, FILE* fp)
+{
+    char* buf;
+
+    PARALLEL_UNSAFE(env);
+    if (!to_callback(env, fp)) {
+        fwrite(s, 1, len, fp);
+        return;
+    }
+    if ((buf = malloc(len + 1)) != NULL) {
+        memcpy(buf, s, len);
+        buf[len] = 0;
+        out_bytes(env, buf, len, fp);
+        free(buf);
     }
 }
 
-/*
- * joy_printf - formatted output.
- * Uses callback if set, otherwise writes to stdout.
- */
+void joy_fprintf(pEnv env, FILE* fp, const char* fmt, ...)
+{
+    va_list ap;
+
+    PARALLEL_UNSAFE(env);
+    va_start(ap, fmt);
+    out_vprintf(env, fp, fmt, ap);
+    va_end(ap);
+}
+
 void joy_printf(pEnv env, const char* fmt, ...)
 {
-    PARALLEL_UNSAFE(env);
     va_list ap;
+
+    PARALLEL_UNSAFE(env);
     va_start(ap, fmt);
-
-    /* First, determine the size needed */
-    va_list ap_copy;
-    va_copy(ap_copy, ap);
-    int needed = vsnprintf(NULL, 0, fmt, ap_copy);
-    va_end(ap_copy);
-
-    if (needed < 0) {
-        va_end(ap);
-        return;
-    }
-
-    /* Allocate buffer and format the string */
-    size_t size = (size_t)needed + 1;
-    char* buffer = malloc(size);
-    if (!buffer) {
-        va_end(ap);
-        return;
-    }
-
-    vsnprintf(buffer, size, fmt, ap);
+    out_vprintf(env, stdout, fmt, ap);
     va_end(ap);
-
-    /* Output using callback or stdio */
-    if (env->io.write_string) {
-        env->io.write_string(env->io.user_data, buffer);
-    } else {
-        fputs(buffer, stdout);
-    }
-
-    free(buffer);
 }
 
 /*
@@ -206,6 +167,36 @@ void joy_flush(pEnv env)
         fflush(stdout);
     }
     /* Note: If using callbacks, assume the callback handles buffering */
+}
+
+/*
+ * joy_warning - report a warning via callback or stderr. Unlike an error, it
+ * is not recorded: the eval result and the exit status do not change.
+ */
+void joy_warning(pEnv env, const char* fmt, ...)
+{
+    va_list ap, ap_copy;
+    int needed;
+    char* buffer;
+
+    va_start(ap, fmt);
+    va_copy(ap_copy, ap);
+    needed = vsnprintf(NULL, 0, fmt, ap_copy);
+    va_end(ap_copy);
+    if (needed < 0 || !(buffer = malloc((size_t)needed + 1))) {
+        va_end(ap);
+        return;
+    }
+    vsnprintf(buffer, (size_t)needed + 1, fmt, ap);
+    va_end(ap);
+    if (env->io.on_error) {
+        env->io.on_error(env->io.user_data, JOY_WARNING, buffer,
+                         env->scanner.srcfilename, env->scanner.linenum, env->scanner.linepos);
+    } else {
+        fflush(stdout);
+        fputs(buffer, stderr);
+    }
+    free(buffer);
 }
 
 /*
