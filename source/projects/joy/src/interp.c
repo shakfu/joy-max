@@ -1,4 +1,7 @@
 /* FILE: interp.c */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* pthread_getattr_np */
+#endif
 /*
  *  module  : interp.c
  *  version : 1.87
@@ -35,6 +38,13 @@
 #include "builtin.h"
 #include "globals.h"
 #include "parallel.h"
+#if defined(__APPLE__) || defined(__linux__)
+#include <pthread.h>
+#elif defined(_WIN32)
+/* Declared here: <windows.h> clashes with Joy's names. Windows 8 and later. */
+__declspec(dllimport) void __stdcall GetCurrentThreadStackLimits(uintptr_t* low,
+                                                                 uintptr_t* high);
+#endif
 
 /*
  * Profiler timing helper - returns current time in nanoseconds.
@@ -51,6 +61,78 @@ static inline int64_t profiler_time_ns(void)
 #else
     return (int64_t)clock() * (1000000000LL / CLOCKS_PER_SEC);
 #endif
+}
+
+#define DEADLINE_INTERVAL 1024 /* operations between clock reads */
+
+#define STACK_RESERVE (128 * 1024) /* C stack kept for builtins and error reports */
+
+/*
+ * The lowest address exec_term may use on this thread's stack, or NULL if
+ * the bounds are unknown. The recursion check needs the real bound: a Max
+ * scheduler thread can have far less stack than the main thread.
+ */
+static char* stack_floor(void)
+{
+    char* low = NULL;
+    size_t size = 0, reserve;
+#if defined(STACK_GROWS_UPWARD)
+    return NULL;
+#elif defined(__APPLE__)
+    pthread_t self = pthread_self();
+    size = pthread_get_stacksize_np(self);
+    low = (char*)pthread_get_stackaddr_np(self) - size;
+#elif defined(__linux__)
+    pthread_attr_t attr;
+    void* addr;
+    if (!pthread_getattr_np(pthread_self(), &attr)) {
+        if (!pthread_attr_getstack(&attr, &addr, &size))
+            low = addr;
+        pthread_attr_destroy(&attr);
+    }
+#elif defined(_WIN32)
+    uintptr_t lo, hi;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    low = (char*)lo;
+    size = hi - lo;
+#endif
+    if (!low)
+        return NULL;
+    reserve = size / 4 < STACK_RESERVE ? size / 4 : STACK_RESERVE;
+    return low + reserve;
+}
+
+/*
+ * arm_limits - start the time limit of an outermost eval, and bound
+ * recursion by the stack of the thread that runs it.
+ */
+void arm_limits(pEnv env)
+{
+    env->config.deadline_ns =
+        env->config.time_limit_ns ? profiler_time_ns() + env->config.time_limit_ns : 0;
+    env->config.deadline_countdown = DEADLINE_INTERVAL;
+    env->config.stack_floor = stack_floor();
+}
+
+/*
+ * The deadline stays set: a nested eval that catches the error returns to
+ * an outer statement, which must stop at its next operation too.
+ */
+static void check_deadline(pEnv env)
+{
+    if (profiler_time_ns() < env->config.deadline_ns) {
+        env->config.deadline_countdown = DEADLINE_INTERVAL;
+        return;
+    }
+    env->config.deadline_countdown = 1;
+    joy_report_error(env, JOY_ERROR_TIMEOUT, "run time error: time limit exceeded\n");
+    abortexecution_(env, ABORT_RETRY);
+}
+
+static void stack_exhausted(pEnv env)
+{
+    joy_report_error(env, JOY_ERROR_RUNTIME, "run time error: recursion too deep\n");
+    abortexecution_(env, ABORT_RETRY);
 }
 
 /*
@@ -270,8 +352,10 @@ void exec_term_protected(pEnv env, Index n, void (*cleanup)(pEnv, void*),
 }
 
 /*
- * exec_term evaluates a sequence of factors. There is no protection against
- * recursion without end condition: it will overflow the call stack.
+ * exec_term evaluates a sequence of factors. Recursion without an end
+ * condition is an error once the stack reaches the floor that arm_limits set;
+ * a C recursion that does not pass through here (deep nesting while reading,
+ * printing or collecting) is not bounded.
  */
 void exec_term(pEnv env, Index n)
 {
@@ -284,6 +368,9 @@ void exec_term(pEnv env, Index n)
 #endif
 
 start:
+    if (env->config.stack_floor &&
+        (uintptr_t)&p < (uintptr_t)env->config.stack_floor)
+        stack_exhausted(env);
     env->stats.calls++;
     if (!n)
         return; /* skip empty program */
@@ -306,6 +393,8 @@ start:
         p = n;
 #endif
         env->stats.opers++;
+        if (env->config.deadline_ns && !--env->config.deadline_countdown)
+            check_deadline(env);
 
         /* Check for breakpoint hit on user-defined symbols */
         {

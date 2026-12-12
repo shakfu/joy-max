@@ -618,6 +618,48 @@ TEST(result_codes)
     joy_destroy(ctx);
 }
 
+/* An endless loop stops at the limit; the context stays usable */
+TEST(time_limit)
+{
+    JoyIO io = { .on_error = record_error };
+    JoyConfig config = { .io = &io };
+    JoyContext* ctx = joy_create(&config);
+    ASSERT(ctx != NULL);
+
+    joy_set_time_limit(ctx, 50);
+    ASSERT_EQ(joy_eval_string(ctx, "1 [true] [dup] while ."), JOY_ERROR_TIMEOUT);
+    ASSERT_EQ(reported, JOY_ERROR_TIMEOUT);
+    ASSERT_EQ(joy_eval_string(ctx, "DEFINE loop == loop ."), JOY_OK);
+    ASSERT_EQ(joy_eval_string(ctx, "loop ."), JOY_ERROR_TIMEOUT);
+    /* Each eval gets the whole limit: this one passes several clock reads */
+    joy_stack_clear(ctx);
+    ASSERT_EQ(joy_eval_string(ctx, "0 [10000 <] [1 +] while ."), JOY_OK);
+    ASSERT_EQ(joy_stack_depth(ctx), 1);
+    ASSERT_STR_EQ(joy_result_string(JOY_ERROR_TIMEOUT), "Time limit exceeded");
+
+    joy_destroy(ctx);
+}
+
+/* Unbounded recursion is an error, not a crash; the context stays usable */
+TEST(deep_recursion)
+{
+    JoyIO io = { .on_error = record_error };
+    JoyConfig config = { .io = &io };
+    JoyContext* ctx = joy_create(&config);
+    ASSERT(ctx != NULL);
+
+    ASSERT_EQ(joy_eval_string(ctx, "DEFINE r == 1 r + ."), JOY_OK);
+    ASSERT_EQ(joy_eval_string(ctx, "r ."), JOY_ERROR_RUNTIME);
+    ASSERT_EQ(reported, JOY_ERROR_RUNTIME);
+    /* recursion inside a combinator, through its C code */
+    ASSERT_EQ(joy_eval_string(ctx, "0 [false] [] [succ] [] linrec ."), JOY_ERROR_RUNTIME);
+    joy_stack_clear(ctx);
+    ASSERT_EQ(joy_eval_string(ctx, "1 2 + ."), JOY_OK);
+    ASSERT_EQ(joy_stack_depth(ctx), 1);
+
+    joy_destroy(ctx);
+}
+
 int main(void)
 {
     printf("Joy API Tests\n");
@@ -635,6 +677,8 @@ int main(void)
     RUN_TEST(stack_ops);
     RUN_TEST(errors);
     RUN_TEST(result_codes);
+    RUN_TEST(time_limit);
+    RUN_TEST(deep_recursion);
     RUN_TEST(autoput);
     RUN_TEST(echo);
     RUN_TEST(memory_stats);

@@ -1,0 +1,2 @@
+(* tests/files.maxpat: found by load and include *)
+DEFINE seven == 7 .

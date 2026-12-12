@@ -43,6 +43,7 @@
 
 #include "joy/joy.h"
 #include "joy_max_bridge.h"
+#include "joy_max_files.h"
 #include "dsp_graph.h"
 #include "joy_lists.h"
 
@@ -85,6 +86,9 @@ typedef struct _joy_tilde {
 
     void*       info_outlet;
     long        verbose;
+    long        timeout;   /* ms per eval; 0 = none */
+    t_symbol*   stdlib;    /* none, ini or basic */
+    char        patcher_dir[MAX_PATH_CHARS]; /* in the include search */
 
     char        last_error[JOY_TILDE_ERR_BUF];
 } t_joy_tilde;
@@ -93,6 +97,8 @@ typedef struct _joy_tilde {
 
 static void* joy_tilde_new(t_symbol* s, long argc, t_atom* argv);
 static void  joy_tilde_free(t_joy_tilde* x);
+static t_max_err joy_tilde_timeout_set(t_joy_tilde* x, void* attr, long argc, t_atom* argv);
+static t_max_err joy_tilde_stdlib_set(t_joy_tilde* x, void* attr, long argc, t_atom* argv);
 static void  joy_tilde_assist(t_joy_tilde* x, void* b, long m, long a, char* s);
 static void  joy_tilde_dsp64(t_joy_tilde* x, t_object* dsp64, short* count,
                               double samplerate, long maxvectorsize, long flags);
@@ -171,6 +177,16 @@ void ext_main(void* r)
     CLASS_ATTR_LONG(c, "verbose", 0, t_joy_tilde, verbose);
     CLASS_ATTR_STYLE_LABEL(c, "verbose", 0, "onoff", "Verbose Mode");
 
+    CLASS_ATTR_LONG(c, "timeout", 0, t_joy_tilde, timeout);
+    CLASS_ATTR_ACCESSORS(c, "timeout", NULL, joy_tilde_timeout_set);
+    CLASS_ATTR_FILTER_MIN(c, "timeout", 0);
+    CLASS_ATTR_LABEL(c, "timeout", 0, "Time Limit (ms)");
+
+    CLASS_ATTR_SYM(c, "stdlib", 0, t_joy_tilde, stdlib);
+    CLASS_ATTR_ACCESSORS(c, "stdlib", NULL, joy_tilde_stdlib_set);
+    CLASS_ATTR_ENUM(c, "stdlib", 0, "none ini basic");
+    CLASS_ATTR_LABEL(c, "stdlib", 0, "Joy Library");
+
     class_dspinit(c);
     class_register(CLASS_BOX, c);
     joy_tilde_class = c;
@@ -187,10 +203,16 @@ static void* joy_tilde_new(t_symbol* s, long argc, t_atom* argv)
     x->num_inputs  = 1;
     x->num_outputs = 1;
     x->verbose     = 0;
+    x->timeout     = JOY_DEFAULT_TIMEOUT_MS;
+    x->stdlib      = gensym("none");
+    strcpy(x->patcher_dir, ".");
 
-    if (argc >= 1 && atom_gettype(argv) == A_LONG)
+    long npos = attr_args_offset((short)argc, argv);
+    attr_args_process(x, (short)argc, argv);
+
+    if (npos >= 1 && atom_gettype(argv) == A_LONG)
         x->num_inputs = CLAMP(atom_getlong(argv), 1, JOY_TILDE_MAX_IO);
-    if (argc >= 2 && atom_gettype(argv + 1) == A_LONG)
+    if (npos >= 2 && atom_gettype(argv + 1) == A_LONG)
         x->num_outputs = CLAMP(atom_getlong(argv + 1), 1, JOY_TILDE_MAX_IO);
 
     /* create DSP inlets (first inlet is automatic) */
@@ -226,7 +248,7 @@ static void* joy_tilde_new(t_symbol* s, long argc, t_atom* argv)
     joy_tilde_init_context(x);
 
     /* optional 3rd arg: load a .dsp definitions file */
-    if (argc >= 3 && atom_gettype(argv + 2) == A_SYM)
+    if (npos >= 3 && atom_gettype(argv + 2) == A_SYM)
         joy_tilde_load_file(x, atom_getsym(argv + 2)->s_name);
 
     return x;
@@ -431,8 +453,9 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
     sysmem_freeptr(text);
 
     if (x->verbose)
-        object_post((t_object*)x, "joy~ eval: %s", code);
+        object_post((t_object*)x, "eval: %s", code);
 
+    jm_patcher_dir((t_object*)x, x->patcher_dir);
     joy_eval_keep(x->ctx, code);
 }
 
@@ -762,16 +785,18 @@ static void tilde_io_on_error(void* user_data, JoyResult result,
                                int line, int column)
 {
     t_joy_tilde* x = (t_joy_tilde*)user_data;
+    char msg[1024];
     (void)file;
-    (void)result;
 
-    object_error((t_object*)x, "joy~ error [%d:%d]: %s",
-                 line, column, message ? message : "(null)");
-
-    if (message) {
-        strncpy(x->last_error, message, JOY_TILDE_ERR_BUF - 1);
-        x->last_error[JOY_TILDE_ERR_BUF - 1] = '\0';
+    jm_message(message, msg, sizeof msg);
+    /* A warning does not change the result: not kept as last_error */
+    if (result == JOY_WARNING) {
+        object_warn((t_object*)x, "%s", msg);
+        return;
     }
+    object_error((t_object*)x, "[%d:%d] %s", line, column, msg);
+    if (message)
+        jm_message(message, x->last_error, JOY_TILDE_ERR_BUF);
 }
 
 /* ---------- context initialization ---------- */
@@ -798,6 +823,39 @@ static void joy_tilde_init_context(t_joy_tilde* x)
 
     pEnv env = joy_get_env(x->ctx);
     env->config.undeferror = 1;
+    joy_set_time_limit(x->ctx, x->timeout);
+    jm_search_init(x->ctx, x->patcher_dir);
+    if (jm_load_stdlib(x->ctx, x->stdlib) != JOY_OK)
+        object_error((t_object*)x, "cannot load @stdlib %s", x->stdlib->s_name);
+}
+
+/* An eval that runs longer stops with JOY_ERROR_TIMEOUT, so a loop cannot
+ * hang Max. */
+static t_max_err joy_tilde_timeout_set(t_joy_tilde* x, void* attr, long argc, t_atom* argv)
+{
+    (void)attr;
+    if (argc && argv) {
+        x->timeout = MAX(0, atom_getlong(argv));
+        if (x->ctx)
+            joy_set_time_limit(x->ctx, x->timeout);
+    }
+    return MAX_ERR_NONE;
+}
+
+/* A library loads into the running context; `none` takes effect only in a
+ * new object. */
+static t_max_err joy_tilde_stdlib_set(t_joy_tilde* x, void* attr, long argc, t_atom* argv)
+{
+    (void)attr;
+    t_symbol* level = argc && argv ? atom_getsym(argv) : NULL;
+    if (!jm_stdlib_valid(level)) {
+        object_error((t_object*)x, "@stdlib takes none, ini or basic");
+        return MAX_ERR_GENERIC;
+    }
+    x->stdlib = level;
+    if (x->ctx && jm_load_stdlib(x->ctx, level) != JOY_OK)
+        object_error((t_object*)x, "cannot load @stdlib %s", level->s_name);
+    return MAX_ERR_NONE;
 }
 
 /* ---------- core: evaluate perform code ---------- */
@@ -831,6 +889,7 @@ static void joy_tilde_eval_perform(t_joy_tilde* x, const char* code)
     buf[len + 1] = '.';
     buf[len + 2] = '\0';
 
+    jm_patcher_dir((t_object*)x, x->patcher_dir);
     JoyResult result = joy_eval_keep(x->ctx, buf);
     if (result != JOY_OK) {
         object_error((t_object*)x, "evaluation failed: %s",
@@ -977,7 +1036,7 @@ static t_max_err joy_tilde_gettext(long argc, t_atom* argv, long* textsize, char
         long n = 0;
         char* piece = NULL;
         t_max_err err = atom_gettext(1, argv + i, &n, &piece,
-                                     OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE);
+                                     OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE | OBEX_UTIL_ATOM_GETTEXT_NOESCAPE);
         if (err != MAX_ERR_NONE || !piece) {
             if (piece)
                 sysmem_freeptr(piece);

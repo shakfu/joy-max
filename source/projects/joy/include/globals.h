@@ -391,6 +391,10 @@ typedef struct EnvConfig {
     unsigned char stepping;       /* 0=off, 1=step-into, 2=step-over, 3=continue */
     int step_depth;               /* current call depth for step-over */
     vector(int)* breakpoints;     /* symbol table indices to break on */
+    int64_t time_limit_ns;        /* per outermost eval; 0 = none */
+    int64_t deadline_ns;          /* set by arm_limits; 0 = none */
+    unsigned deadline_countdown;  /* operations until the next clock read */
+    char* stack_floor;            /* set by arm_limits; NULL = none */
 } EnvConfig;
 
 /* Profiler data per symbol */
@@ -608,6 +612,7 @@ void fatal(char* str);
 void abortexecution_(pEnv env, int num);
 /* interp.c */
 void exec_term(pEnv env, Index n);
+void arm_limits(pEnv env);
 int joy_truth(pEnv env, Index node); /* condition value, as `while` reads it */
 void exec_term_protected(pEnv env, Index n, void (*cleanup)(pEnv, void*),
                          void* arg);

@@ -755,6 +755,7 @@ start:
      * setup return address of error, abort, or quit.
      */
     global_env = &env; /* for fatal() which has no env parameter */
+    arm_limits(&env);   /* time_limit_ns is 0: only the recursion bound */
     if (setjmp(env.error_jmp) == ABORT_QUIT)
         goto einde; /* return here after error or abort */
     /*

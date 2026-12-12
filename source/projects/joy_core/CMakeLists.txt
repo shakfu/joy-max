@@ -90,4 +90,7 @@ target_sources(joycore PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/joy_lists.c")
 
 add_executable(test_joy_lists test_joy_lists.c)
 target_link_libraries(test_joy_lists PRIVATE joycore)
+target_compile_definitions(test_joy_lists PRIVATE
+    JOY_LIB_DIR="${JOY_SOURCE_DIR}/lib"
+    TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 add_test(NAME joy_lists_tests COMMAND test_joy_lists)

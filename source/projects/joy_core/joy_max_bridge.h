@@ -10,6 +10,7 @@
 #ifndef JOY_MAX_BRIDGE_H
 #define JOY_MAX_BRIDGE_H
 
+#include <stdio.h>
 #include <string.h>
 #include <stddef.h>
 
@@ -22,6 +23,21 @@
 
 /* The define above also renames Env's `error` member. */
 #define JM_ENV_ERROR(env) ((env)->joy_internal_error)
+
+/* jm_message -- msg into buf without the newline Joy ends it with */
+static inline const char* jm_message(const char* msg, char* buf, size_t n)
+{
+    size_t len;
+
+    snprintf(buf, n, "%s", msg ? msg : "(null)");
+    len = strlen(buf);
+    while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+        buf[--len] = '\0';
+    return buf;
+}
+
+/* Time limit of a new [joy] or [joy~] eval, in ms; the @timeout default */
+#define JOY_DEFAULT_TIMEOUT_MS 1000
 
 /* JoyContext definition (mirrors src/joy.c) so we can access env */
 struct JoyContext {
@@ -44,6 +60,9 @@ static inline pEnv joy_get_env(JoyContext* ctx) {
  * to the end of `source` and drops what is unread after an error. Text after
  * the last '.' runs as if a '.' followed it.
  * Returns the first runtime error, or the last syntax error, or JOY_OK.
+ * As joy_eval_string, an outermost call sets the GC stack bottom, starts
+ * the time limit (joy_set_time_limit) and bounds recursion by this thread's
+ * stack.
  */
 static inline JoyResult joy_eval_keep(JoyContext* ctx, const char* source)
 {
@@ -52,6 +71,12 @@ static inline JoyResult joy_eval_keep(JoyContext* ctx, const char* source)
 
     pEnv env = &ctx->env;
     EnvScanner* scan = &env->scanner;
+    char frame;
+    if (scan->eval_depth++ == 0) {
+        bottom_of_stack = &frame;
+        gc_ctx_set_stack_bottom(gc_get_default_context(), &frame);
+        arm_limits(env);
+    }
     const unsigned char outer_mode = scan->endmode;
     const Operator outer_sym = scan->sym;
     const int outer_level = scan->endlevel;
@@ -123,6 +148,12 @@ static inline JoyResult joy_eval_keep(JoyContext* ctx, const char* source)
     scan->endpush = outer_push;
     memcpy(env->error_jmp, outer_jmp, sizeof(jmp_buf));
     JM_ENV_ERROR(env).code = outer_code;
+    if (--scan->eval_depth == 0) {
+        bottom_of_stack = NULL;
+        gc_ctx_set_stack_bottom(gc_get_default_context(), NULL);
+        env->config.deadline_ns = 0;
+        env->config.stack_floor = NULL;
+    }
     ctx->last_result = result;
     return result;
 }

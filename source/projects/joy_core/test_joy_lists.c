@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 
 #include "joy/joy.h"
 #include "joy_max_bridge.h"
@@ -179,12 +180,104 @@ static void test_eval_keep(void)
     joy_destroy(ctx);
 }
 
+/* An endless loop stops at the time limit; the next block runs normally */
+static void test_eval_keep_timeout(void)
+{
+    JoyContext* ctx = new_ctx();
+    pEnv env = joy_get_env(ctx);
+    joy_set_time_limit(ctx, 50);
+    CHECK(joy_eval_keep(ctx, "1 [true] [dup] while .") == JOY_ERROR_TIMEOUT);
+    CHECK(env->scanner.eval_depth == 0);
+    CHECK(env->config.deadline_ns == 0);
+    /* the limit is per block: this one passes several clock reads */
+    joy_stack_clear(ctx);
+    CHECK(joy_eval_keep(ctx, "0 [10000 <] [1 +] while .") == JOY_OK);
+    CHECK(top_int(env) == 10000);
+    joy_destroy(ctx);
+}
+
+/* Unbounded recursion is an error, not a crash; the next block runs */
+static void test_eval_keep_deep_recursion(void)
+{
+    JoyContext* ctx = new_ctx();
+    pEnv env = joy_get_env(ctx);
+    CHECK(joy_eval_keep(ctx, "DEFINE r == 1 r + . r .") == JOY_ERROR_RUNTIME);
+    CHECK(env->config.stack_floor == NULL);
+    joy_stack_clear(ctx);
+    CHECK(joy_eval_keep(ctx, "6 7 * .") == JOY_OK);
+    CHECK(top_int(env) == 42);
+    joy_destroy(ctx);
+}
+
+/* Joy's messages end in a newline; the console and outlet copies do not */
+static void test_message_trim(void)
+{
+    char buf[16];
+    CHECK(strcmp(jm_message("bad\n", buf, sizeof buf), "bad") == 0);
+    CHECK(strcmp(jm_message("bad\r\n\n", buf, sizeof buf), "bad") == 0);
+    CHECK(strcmp(jm_message("ok", buf, sizeof buf), "ok") == 0);
+    CHECK(strcmp(jm_message("\n", buf, sizeof buf), "") == 0);
+    CHECK(strcmp(jm_message(NULL, buf, sizeof buf), "(null)") == 0);
+    CHECK(strcmp(jm_message("0123456789abcdefgh", buf, sizeof buf), "0123456789abcde") == 0);
+}
+
+/* As [joy @stdlib basic]: inilib by path, then libload finds the rest in
+ * the folder that include added to the search */
+static void test_stdlib_basic(void)
+{
+    JoyContext* ctx = new_ctx();
+    pEnv env = joy_get_env(ctx);
+    CHECK(joy_load_stdlib(ctx, JOY_LIB_DIR "/inilib.joy") == JOY_OK);
+    CHECK(joy_eval_string(ctx, "basic-libload .") == JOY_OK);
+    joy_stack_clear(ctx);
+    CHECK(joy_eval_keep(ctx, "_agglib _seqlib _numlib and and .") == JOY_OK);
+    CHECK(env->stck && nodetype(env->stck) == BOOLEAN_ && nodevalue(env->stck).num);
+    joy_destroy(ctx);
+}
+
+/* As jm_search_init and [joy load]: a pushed folder is searched, and a quoted
+ * absolute path with a space and an escaped quote is included */
+static void test_include_search(void)
+{
+    const char* dir = TEST_TMP_DIR "/inc dir";
+    char path[512];
+    mkdir(dir, 0755);
+    snprintf(path, sizeof path, "%s/a\"b.joy", dir);
+    FILE* fp = fopen(path, "w");
+    CHECK(fp != NULL);
+    if (!fp)
+        return;
+    fputs("DEFINE seven == 7 .\n", fp);
+    fclose(fp);
+
+    JoyContext* ctx = new_ctx();
+    pEnv env = joy_get_env(ctx);
+    vec_push(env->pathnames, (char*)dir);
+    CHECK(joy_eval_keep(ctx, "\"a\\\"b.joy\" include . seven .") == JOY_OK);
+    CHECK(top_int(env) == 7);
+    joy_destroy(ctx);
+
+    ctx = new_ctx();
+    env = joy_get_env(ctx);
+    char code[600];
+    snprintf(code, sizeof code, "\"%s/a\\\"b.joy\" include . seven .", dir);
+    CHECK(joy_eval_keep(ctx, code) == JOY_OK);
+    CHECK(top_int(env) == 7);
+    joy_destroy(ctx);
+    remove(path);
+}
+
 int main(void)
 {
     test_roundtrip_and_map();
     test_large_survives_gc();
     test_numbers_len_types();
     test_eval_keep();
+    test_eval_keep_timeout();
+    test_eval_keep_deep_recursion();
+    test_message_trim();
+    test_stdlib_basic();
+    test_include_search();
     printf("joy_lists tests: %s\n", failed ? "FAILED" : "passed");
     return failed != 0;
 }

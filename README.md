@@ -24,6 +24,19 @@ Joy language DSP external. Dual mode operation:
 
   `putbuf` resizes the `buffer~` to the lists' length, and checks everything before it changes the stack or the buffer. Both are limited to 1M frames per channel. Values are lists, not Joy vectors: `map`, `vscale` and `v+` take lists.
 
+### joy
+
+Joy interpreter. A message runs as Joy; results stay on the stack and the top goes out the left outlet. `load <file>` runs a Joy file found by Max's file search.
+
+### Joy attributes (`joy`, `joy~`)
+
+| Attribute | Default | |
+|-----------|---------|-|
+| `@timeout` | `1000` | ms one evaluation may run before it stops with "time limit exceeded". `0` means no limit. The clock is read between Joy operations, so one builtin looping in C is not stopped. |
+| `@stdlib` | `none` | `ini` loads `inilib.joy`; `basic` adds `agglib`, `seqlib` and `numlib`. `agglib` redefines the builtin `transpose`. Setting `none` takes effect at `reset` (`joy`) or in a new object (`joy~`). |
+
+Unbounded recursion stops with "recursion too deep" instead of crashing Max. Joy's `include` and `libload` search the current directory, then the folders of files already included, then the patcher's folder, the package's `examples/`, the vendored `source/projects/joy/lib`, and `$HOME`. Warnings go to the Max console, not the error outlet.
+
 ### dsp_graph~
 
 Standalone compiled DSP graph external (no Joy dependency). Any message is compiled as an RPN DSP expression.

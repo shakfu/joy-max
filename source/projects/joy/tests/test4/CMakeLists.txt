@@ -122,6 +122,12 @@ add_test(NAME input_errors
                  ${CMAKE_SOURCE_DIR} ${TEST4_SOURCE_DIR}/input_errors.joy)
 set_tests_properties(input_errors PROPERTIES ENVIRONMENT "ALLOW_ERRORS=1")
 
+# Unbounded recursion raises an error instead of overflowing the C stack
+add_test(NAME deep_recursion
+         COMMAND ${CMAKE_SOURCE_DIR}/tools/run_test.sh ${JOY_EXECUTABLE}
+                 ${CMAKE_SOURCE_DIR} ${TEST4_SOURCE_DIR}/deep_recursion.joy)
+set_tests_properties(deep_recursion PROPERTIES ENVIRONMENT "ALLOW_ERRORS=1")
+
 # Oversized vector/matrix dimensions raise errors (native types only)
 if(JOY_NATIVE_TYPES)
   add_test(NAME size_errors

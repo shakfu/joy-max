@@ -11,6 +11,7 @@
 
 #include "joy/joy.h"
 #include "joy_max_bridge.h"
+#include "joy_max_files.h"
 
 #define JOY_MAX_OUTPUT_BUF  4096
 #define JOY_MAX_CODE_BUF    4096
@@ -29,12 +30,18 @@ typedef struct _joy_obj {
     void*       result_outlet;
     void*       error_outlet;
     long        verbose;
+    long        timeout;   /* ms per eval; 0 = none */
+    t_symbol*   stdlib;    /* none, ini or basic */
+    char        patcher_dir[MAX_PATH_CHARS]; /* in the include search */
 } t_joy_obj;
 
 /* ---------- forward declarations ---------- */
 
 static void* joy_obj_new(t_symbol* s, long argc, t_atom* argv);
 static void  joy_obj_free(t_joy_obj* x);
+static t_max_err joy_obj_timeout_set(t_joy_obj* x, void* attr, long argc, t_atom* argv);
+static t_max_err joy_obj_stdlib_set(t_joy_obj* x, void* attr, long argc, t_atom* argv);
+static void  joy_obj_load(t_joy_obj* x, t_symbol* s);
 static void  joy_obj_assist(t_joy_obj* x, void* b, long m, long a, char* s);
 static void  joy_obj_anything(t_joy_obj* x, t_symbol* s, long argc, t_atom* argv);
 static void  joy_obj_bang(t_joy_obj* x);
@@ -82,10 +89,21 @@ void ext_main(void* r)
     class_addmethod(c, (method)joy_obj_clear,    "clear",    0);
     class_addmethod(c, (method)joy_obj_stack,    "stack",    0);
     class_addmethod(c, (method)joy_obj_reset,    "reset",    0);
+    class_addmethod(c, (method)joy_obj_load,     "load",     A_SYM, 0);
     class_addmethod(c, (method)joy_obj_assist,   "assist",   A_CANT, 0);
 
     CLASS_ATTR_LONG(c, "verbose", 0, t_joy_obj, verbose);
     CLASS_ATTR_STYLE_LABEL(c, "verbose", 0, "onoff", "Verbose Mode");
+
+    CLASS_ATTR_LONG(c, "timeout", 0, t_joy_obj, timeout);
+    CLASS_ATTR_ACCESSORS(c, "timeout", NULL, joy_obj_timeout_set);
+    CLASS_ATTR_FILTER_MIN(c, "timeout", 0);
+    CLASS_ATTR_LABEL(c, "timeout", 0, "Time Limit (ms)");
+
+    CLASS_ATTR_SYM(c, "stdlib", 0, t_joy_obj, stdlib);
+    CLASS_ATTR_ACCESSORS(c, "stdlib", NULL, joy_obj_stdlib_set);
+    CLASS_ATTR_ENUM(c, "stdlib", 0, "none ini basic");
+    CLASS_ATTR_LABEL(c, "stdlib", 0, "Joy Library");
 
     class_register(CLASS_BOX, c);
     joy_obj_class = c;
@@ -108,6 +126,9 @@ static void* joy_obj_new(t_symbol* s, long argc, t_atom* argv)
     x->output_len = 0;
     x->last_code[0] = '\0';
     x->verbose = 0;
+    x->timeout = JOY_DEFAULT_TIMEOUT_MS;
+    x->stdlib = gensym("none");
+    strcpy(x->patcher_dir, ".");
 
     /* process attributes */
     attr_args_process(x, argc, argv);
@@ -115,7 +136,7 @@ static void* joy_obj_new(t_symbol* s, long argc, t_atom* argv)
     joy_obj_init_context(x);
 
     if (x->verbose)
-        object_post((t_object*)x, "joy: %s", joy_version());
+        object_post((t_object*)x, "%s", joy_version());
 
     return x;
 }
@@ -189,8 +210,8 @@ static void joy_obj_code(t_joy_obj* x, t_symbol* s, long argc, t_atom* argv)
     } else {
         long textsize = 0;
         if (atom_gettext(argc, argv, &textsize, &owned,
-                         OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE) != MAX_ERR_NONE || !owned) {
-            object_error((t_object*)x, "joy: code: failed to convert message to text");
+                         OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE | OBEX_UTIL_ATOM_GETTEXT_NOESCAPE) != MAX_ERR_NONE || !owned) {
+            object_error((t_object*)x, "code: failed to convert message to text");
             if (owned) sysmem_freeptr(owned);
             return;
         }
@@ -198,7 +219,7 @@ static void joy_obj_code(t_joy_obj* x, t_symbol* s, long argc, t_atom* argv)
     }
 
     if (strlen(text) >= JOY_MAX_CODE_BUF) {
-        object_error((t_object*)x, "joy: code too long (%d bytes max)", JOY_MAX_CODE_BUF - 1);
+        object_error((t_object*)x, "code too long (%d bytes max)", JOY_MAX_CODE_BUF - 1);
     } else {
         strcpy(x->last_code, text);
         joy_obj_eval(x, x->last_code);
@@ -209,7 +230,7 @@ static void joy_obj_code(t_joy_obj* x, t_symbol* s, long argc, t_atom* argv)
 static void joy_obj_bang(t_joy_obj* x)
 {
     if (x->last_code[0] == '\0') {
-        object_error((t_object*)x, "joy: no code to re-evaluate");
+        object_error((t_object*)x, "no code to re-evaluate");
         return;
     }
     joy_obj_eval(x, x->last_code);
@@ -220,7 +241,7 @@ static void joy_obj_clear(t_joy_obj* x)
     if (x->ctx)
         joy_stack_clear(x->ctx);
     if (x->verbose)
-        object_post((t_object*)x, "joy: stack cleared");
+        object_post((t_object*)x, "stack cleared");
 }
 
 static void joy_obj_stack(t_joy_obj* x)
@@ -235,7 +256,7 @@ static void joy_obj_reset(t_joy_obj* x)
     x->ctx = NULL;
     joy_obj_init_context(x);
     if (x->verbose)
-        object_post((t_object*)x, "joy: context reset");
+        object_post((t_object*)x, "context reset");
 }
 
 /* ---------- I/O callbacks ---------- */
@@ -257,14 +278,20 @@ static void io_on_error(void* user_data, JoyResult result,
                          int line, int column)
 {
     t_joy_obj* x = (t_joy_obj*)user_data;
+    char msg[1024];
     (void)file;
 
-    object_error((t_object*)x, "joy error [%d:%d]: %s",
-                 line, column, message ? message : "(null)");
+    jm_message(message, msg, sizeof msg);
+    /* A warning does not change the result: console only, not the outlet */
+    if (result == JOY_WARNING) {
+        object_warn((t_object*)x, "%s", msg);
+        return;
+    }
+    object_error((t_object*)x, "[%d:%d] %s", line, column, msg);
 
     if (x->error_outlet) {
         t_atom a;
-        atom_setsym(&a, gensym(message ? (char*)message : "error"));
+        atom_setsym(&a, gensym(msg));
         outlet_anything(x->error_outlet, gensym("error"), 1, &a);
     }
 }
@@ -315,20 +342,73 @@ static void joy_obj_init_context(t_joy_obj* x)
 
     x->ctx = joy_create(&config);
     if (!x->ctx) {
-        object_error((t_object*)x, "joy: failed to create interpreter context");
+        object_error((t_object*)x, "failed to create interpreter context");
         return;
     }
 
     /* enable error reporting for undefined symbols */
     pEnv env = joy_get_env(x->ctx);
     env->config.undeferror = 1;
+    joy_set_time_limit(x->ctx, x->timeout);
+    jm_search_init(x->ctx, x->patcher_dir);
+    if (jm_load_stdlib(x->ctx, x->stdlib) != JOY_OK)
+        object_error((t_object*)x, "cannot load @stdlib %s", x->stdlib->s_name);
+}
+
+/* An eval that runs longer stops with JOY_ERROR_TIMEOUT, so a loop cannot
+ * hang Max. */
+static t_max_err joy_obj_timeout_set(t_joy_obj* x, void* attr, long argc, t_atom* argv)
+{
+    (void)attr;
+    if (argc && argv) {
+        x->timeout = MAX(0, atom_getlong(argv));
+        if (x->ctx)
+            joy_set_time_limit(x->ctx, x->timeout);
+    }
+    return MAX_ERR_NONE;
+}
+
+/* A library loads into the running context; `none` takes effect at reset. */
+static t_max_err joy_obj_stdlib_set(t_joy_obj* x, void* attr, long argc, t_atom* argv)
+{
+    (void)attr;
+    t_symbol* level = argc && argv ? atom_getsym(argv) : NULL;
+    if (!jm_stdlib_valid(level)) {
+        object_error((t_object*)x, "@stdlib takes none, ini or basic");
+        return MAX_ERR_GENERIC;
+    }
+    x->stdlib = level;
+    if (x->ctx && jm_load_stdlib(x->ctx, level) != JOY_OK)
+        object_error((t_object*)x, "cannot load @stdlib %s", level->s_name);
+    return MAX_ERR_NONE;
+}
+
+/* Run a Joy file found by Max's search: the patcher's folder, then the search path */
+static void joy_obj_load(t_joy_obj* x, t_symbol* s)
+{
+    char name[MAX_PATH_CHARS], full[MAX_PATH_CHARS], code[JOY_MAX_CODE_BUF];
+    short path;
+    t_fourcc type;
+
+    snprintf(name, sizeof name, "%s", s->s_name);
+    if (locatefile_extended(name, &path, &type, NULL, 0) ||
+        path_toabsolutesystempath(path, name, full)) {
+        object_error((t_object*)x, "file not found: %s", s->s_name);
+        return;
+    }
+    if (!jm_include_code(full, code, sizeof code)) {
+        object_error((t_object*)x, "path too long: %s", full);
+        return;
+    }
+    joy_obj_eval(x, code);
 }
 
 /* ---------- evaluation ---------- */
 
 /*
  * Convert an atom array to a Joy code string and evaluate it.
- * Uses Max's atom_gettext for robust atom-to-text serialization.
+ * Uses Max's atom_gettext for robust atom-to-text serialization. NOESCAPE:
+ * a quote typed as \" in a message box must reach Joy as a bare quote.
  */
 static void joy_obj_eval_atoms(t_joy_obj* x, long argc, t_atom* argv)
 {
@@ -336,9 +416,9 @@ static void joy_obj_eval_atoms(t_joy_obj* x, long argc, t_atom* argv)
     char* text = NULL;
 
     t_max_err err = atom_gettext(argc, argv, &textsize, &text,
-                                 OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE);
+                                 OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE | OBEX_UTIL_ATOM_GETTEXT_NOESCAPE);
     if (err != MAX_ERR_NONE || !textsize || !text) {
-        object_error((t_object*)x, "joy: failed to convert atoms to text");
+        object_error((t_object*)x, "failed to convert atoms to text");
         if (text)
             sysmem_freeptr(text);
         return;
@@ -347,7 +427,7 @@ static void joy_obj_eval_atoms(t_joy_obj* x, long argc, t_atom* argv)
     /* build Joy code: text + " ." terminator */
     size_t len = strlen(text);
     if (len + 3 > JOY_MAX_CODE_BUF) {
-        object_error((t_object*)x, "joy: code too long");
+        object_error((t_object*)x, "code too long");
         sysmem_freeptr(text);
         return;
     }
@@ -369,19 +449,20 @@ static void joy_obj_eval_atoms(t_joy_obj* x, long argc, t_atom* argv)
 static void joy_obj_eval(t_joy_obj* x, const char* code)
 {
     if (!x->ctx) {
-        object_error((t_object*)x, "joy: no interpreter context");
+        object_error((t_object*)x, "no interpreter context");
         return;
     }
 
     output_buf_reset(x);
+    jm_patcher_dir((t_object*)x, x->patcher_dir);
 
     if (x->verbose)
-        object_post((t_object*)x, "joy eval: %s", code);
+        object_post((t_object*)x, "eval: %s", code);
 
     JoyResult result = joy_eval_keep(x->ctx, code);
 
     if (x->verbose)
-        object_post((t_object*)x, "joy result: %s, stack depth: %zu",
+        object_post((t_object*)x, "result: %s, stack depth: %zu",
                     joy_result_string(result), joy_stack_depth(x->ctx));
 
     /* if Joy printed output via callbacks, send as symbol */
@@ -398,7 +479,7 @@ static void joy_obj_eval(t_joy_obj* x, const char* code)
     }
 
     if (result != JOY_OK && result != JOY_ERROR_QUIT) {
-        object_error((t_object*)x, "joy: eval returned %s", joy_result_string(result));
+        object_error((t_object*)x, "eval returned %s", joy_result_string(result));
         return;
     }
 
@@ -534,7 +615,7 @@ static void joy_obj_output_stack(t_joy_obj* x)
 {
     if (!x->ctx || joy_stack_empty(x->ctx)) {
         if (x->verbose)
-            object_post((t_object*)x, "joy: stack is empty");
+            object_post((t_object*)x, "stack is empty");
         return;
     }
 

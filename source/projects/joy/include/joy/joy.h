@@ -44,7 +44,8 @@ typedef enum JoyResult {
     JOY_ERROR_IO,                  /* I/O error */
     JOY_ERROR_QUIT,                /* Quit was requested */
     JOY_ERROR_ABORT,               /* Abort was requested */
-    JOY_WARNING                    /* Warning, to on_error only */
+    JOY_WARNING,                   /* Warning, to on_error only */
+    JOY_ERROR_TIMEOUT              /* Time limit exceeded */
 } JoyResult;
 
 /*
@@ -191,6 +192,14 @@ void joy_set_echo(JoyContext* ctx, int enabled);
  * Get echo mode.
  */
 int joy_get_echo(JoyContext* ctx);
+
+/*
+ * Stop an outermost eval after ms milliseconds, with JOY_ERROR_TIMEOUT.
+ * 0, the default, means no limit. The clock is read between operations, so
+ * one builtin looping in C, or a blocking read_char, is not stopped. Without
+ * a monotonic clock (Windows) the limit is CPU time.
+ */
+void joy_set_time_limit(JoyContext* ctx, long ms);
 
 /*
  * Get number of nodes currently in use. Falls after a collection.

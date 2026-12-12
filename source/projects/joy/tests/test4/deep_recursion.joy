@@ -1,0 +1,8 @@
+(*
+    module  : deep_recursion.joy
+    Unbounded recursion is an error, not a crash, and the session goes on.
+*)
+DEFINE r == 1 r + .
+r .
+0 [false] [] [succ] [] linrec .
+1 1 + 2 =.

@@ -36,6 +36,7 @@ const char* joy_result_string(JoyResult result)
     case JOY_ERROR_QUIT:          return "Quit requested";
     case JOY_ERROR_ABORT:         return "Abort requested";
     case JOY_WARNING:             return "Warning";
+    case JOY_ERROR_TIMEOUT:       return "Time limit exceeded";
     default:                      return "Unknown error";
     }
 }
@@ -308,6 +309,7 @@ static void enter_eval(JoyContext* ctx, char* frame)
     if (ctx->env.scanner.eval_depth++ == 0) {
         bottom_of_stack = frame; /* read by GC_gcollect */
         gc_ctx_set_stack_bottom(gc_get_default_context(), frame);
+        arm_limits(&ctx->env);
     }
 }
 
@@ -316,6 +318,8 @@ static void leave_eval(JoyContext* ctx)
     if (--ctx->env.scanner.eval_depth == 0) {
         bottom_of_stack = NULL;
         gc_ctx_set_stack_bottom(gc_get_default_context(), NULL);
+        ctx->env.config.deadline_ns = 0;
+        ctx->env.config.stack_floor = NULL;
     }
 }
 
@@ -463,6 +467,15 @@ int joy_get_echo(JoyContext* ctx)
     if (!ctx)
         return 0;
     return ctx->env.config.echoflag;
+}
+
+/*
+ * Set the time limit of an outermost eval, in milliseconds.
+ */
+void joy_set_time_limit(JoyContext* ctx, long ms)
+{
+    if (ctx)
+        ctx->env.config.time_limit_ns = ms > 0 ? (int64_t)ms * 1000000 : 0;
 }
 
 /*

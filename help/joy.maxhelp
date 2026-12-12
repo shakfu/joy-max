@@ -4,13 +4,64 @@
         "appversion": {
             "major": 9,
             "minor": 2,
-            "revision": 1,
+            "revision": 2,
             "architecture": "x64",
             "modernui": 1
         },
         "classnamespace": "box",
-        "rect": [ 100.0, 100.0, 800.0, 600.0 ],
+        "rect": [ 100.0, 100.0, 800.0, 660.0 ],
         "boxes": [
+            {
+                "box": {
+                    "id": "obj-help6",
+                    "maxclass": "comment",
+                    "numinlets": 1,
+                    "numoutlets": 0,
+                    "patching_rect": [ 30.0, 477.0, 500.0, 20.0 ],
+                    "text": "load <file> - run a Joy file found by Max's file search"
+                }
+            },
+            {
+                "box": {
+                    "fontface": 1,
+                    "id": "obj-section3",
+                    "maxclass": "comment",
+                    "numinlets": 1,
+                    "numoutlets": 0,
+                    "patching_rect": [ 15.0, 507.0, 300.0, 20.0 ],
+                    "text": "Attributes:"
+                }
+            },
+            {
+                "box": {
+                    "id": "obj-attr1",
+                    "maxclass": "comment",
+                    "numinlets": 1,
+                    "numoutlets": 0,
+                    "patching_rect": [ 30.0, 532.0, 560.0, 20.0 ],
+                    "text": "@timeout <ms> - stop one evaluation after ms (default 1000, 0 = no limit)"
+                }
+            },
+            {
+                "box": {
+                    "id": "obj-attr2",
+                    "maxclass": "comment",
+                    "numinlets": 1,
+                    "numoutlets": 0,
+                    "patching_rect": [ 30.0, 552.0, 560.0, 20.0 ],
+                    "text": "@stdlib none|ini|basic - load inilib; basic adds agglib, seqlib and numlib"
+                }
+            },
+            {
+                "box": {
+                    "id": "obj-attr3",
+                    "maxclass": "comment",
+                    "numinlets": 1,
+                    "numoutlets": 0,
+                    "patching_rect": [ 30.0, 572.0, 560.0, 20.0 ],
+                    "text": "include and libload also search the patcher's folder, examples/ and the Joy library"
+                }
+            },
             {
                 "box": {
                     "id": "obj-7",
@@ -172,8 +223,7 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 30.0, 287.0, 200.0, 22.0 ],
-                    "text": "1 2 3 4 5 6"
+                    "patching_rect": [ 30.0, 287.0, 200.0, 22.0 ]
                 }
             },
             {
@@ -183,8 +233,7 @@
                     "numinlets": 2,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
-                    "patching_rect": [ 250.0, 287.0, 200.0, 22.0 ],
-                    "text": "depth 2"
+                    "patching_rect": [ 250.0, 287.0, 200.0, 22.0 ]
                 }
             },
             {
@@ -225,7 +274,7 @@
                     "numinlets": 1,
                     "numoutlets": 0,
                     "patching_rect": [ 30.0, 377.0, 500.0, 20.0 ],
-                    "text": "anything - evaluate Joy code (e.g. '2 3 +' or '[1 2 3] reverse')"
+                    "text": "anything - evaluate Joy code (e.g. '2 3 +' or '[1 2 3] rest')"
                 }
             },
             {

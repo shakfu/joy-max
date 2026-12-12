@@ -2916,6 +2916,26 @@
                         "boxes": [
                             {
                                 "box": {
+                                    "id": "obj-rl21a",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 730.0, 113.0, 480.0, 20.0 ],
+                                    "text": "@timeout <ms> - stop one Joy evaluation after ms (default 1000, 0 = no limit)"
+                                }
+                            },
+                            {
+                                "box": {
+                                    "id": "obj-rl21b",
+                                    "maxclass": "comment",
+                                    "numinlets": 1,
+                                    "numoutlets": 0,
+                                    "patching_rect": [ 730.0, 133.0, 520.0, 20.0 ],
+                                    "text": "@stdlib none|ini|basic - load the Joy library; include also searches the patcher's folder and examples/"
+                                }
+                            },
+                            {
+                                "box": {
                                     "fontface": 1,
                                     "fontsize": 16.0,
                                     "id": "obj-title",
@@ -3157,7 +3177,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 720.0, 125.0, 131.0, 20.0 ],
+                                    "patching_rect": [ 720.0, 165.0, 131.0, 20.0 ],
                                     "text": "Inlets and outlets"
                                 }
                             },
@@ -3167,7 +3187,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 730.0, 148.0, 449.5, 20.0 ],
+                                    "patching_rect": [ 730.0, 188.0, 449.5, 20.0 ],
                                     "text": "inlet 1: signal in1 and all messages; inlets 2..N: signals in2..inN"
                                 }
                             },
@@ -3177,7 +3197,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 730.0, 168.0, 475.5, 20.0 ],
+                                    "patching_rect": [ 730.0, 208.0, 475.5, 20.0 ],
                                     "text": "outlets 1..N: signals; last outlet: info (status, param <name> <value>)"
                                 }
                             },
@@ -3188,7 +3208,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 720.0, 200.0, 183.0, 20.0 ],
+                                    "patching_rect": [ 720.0, 240.0, 183.0, 20.0 ],
                                     "text": "Name lookup in expressions"
                                 }
                             },
@@ -3198,7 +3218,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 730.0, 223.0, 469.0, 20.0 ],
+                                    "patching_rect": [ 730.0, 263.0, 469.0, 20.0 ],
                                     "text": "keywords, then let names, then defs, then builtins, then header params"
                                 }
                             },
@@ -3208,7 +3228,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 730.0, 243.0, 521.0, 20.0 ],
+                                    "patching_rect": [ 730.0, 283.0, 521.0, 20.0 ],
                                     "text": "keywords cannot be rebound: let param sr ms, stack words, inN fbreadN fbwriteN"
                                 }
                             },
@@ -3218,7 +3238,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 730.0, 263.0, 501.5, 20.0 ],
+                                    "patching_rect": [ 730.0, 303.0, 501.5, 20.0 ],
                                     "text": "a def body sees its own let names and header params, not its caller's names"
                                 }
                             },
@@ -3229,7 +3249,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 720.0, 295.0, 124.5, 20.0 ],
+                                    "patching_rect": [ 720.0, 335.0, 124.5, 20.0 ],
                                     "text": "Buffer mode (Joy)"
                                 }
                             },
@@ -3239,7 +3259,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 730.0, 318.0, 501.5, 20.0 ],
+                                    "patching_rect": [ 730.0, 358.0, 501.5, 20.0 ],
                                     "text": "each stack value fills one outlet from the left; missing outlets are silent"
                                 }
                             },
@@ -3249,7 +3269,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 730.0, 338.0, 527.5, 20.0 ],
+                                    "patching_rect": [ 730.0, 378.0, 527.5, 20.0 ],
                                     "text": "lists and vectors loop; a number is constant; channels share the longest length"
                                 }
                             },
@@ -3371,7 +3391,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 720.0, 370.0, 105.0, 20.0 ],
+                                    "patching_rect": [ 720.0, 410.0, 105.0, 20.0 ],
                                     "text": "buffer~ access"
                                 }
                             },
@@ -3381,7 +3401,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 730.0, 393.0, 482.0, 20.0 ],
+                                    "patching_rect": [ 730.0, 433.0, 482.0, 20.0 ],
                                     "text": "getbuf <name> - push each channel as a list of floats, channel 1 deepest"
                                 }
                             },
@@ -3391,7 +3411,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 730.0, 413.0, 488.5, 20.0 ],
+                                    "patching_rect": [ 730.0, 453.0, 488.5, 20.0 ],
                                     "text": "putbuf <name> - pop one list per channel, top = last; resizes the buffer~"
                                 }
                             },
@@ -3401,7 +3421,7 @@
                                     "maxclass": "comment",
                                     "numinlets": 1,
                                     "numoutlets": 0,
-                                    "patching_rect": [ 730.0, 433.0, 436.5, 20.0 ],
+                                    "patching_rect": [ 730.0, 473.0, 436.5, 20.0 ],
                                     "text": "getbuf then putbuf leaves the buffer unchanged; at most 1M frames"
                                 }
                             }

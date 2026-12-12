@@ -4,6 +4,14 @@
 
 ### Added
 
+- **`@timeout`** (`joy`, `joy~`): an evaluation that runs longer than this many ms (default 1000, `0` for none) stops with "time limit exceeded". Before, an endless loop hung Max, since Joy runs on the thread that would have to deliver a stop message. The limit comes from Joy's new `joy_set_time_limit`, added upstream for this. `joy_eval_keep` now starts it, and also sets the GC stack bottom, as Joy's own evals do. Without that bottom, the collector for Joy's strings never ran (`gc.c` skips a collection with no stack bound), so they leaked.
+
+- **Unbounded recursion is an error, "recursion too deep"; it crashed Max.** The bound comes from upstream Joy's new stack check. `joy_eval_keep` arms it per call, because the thread, and with it the stack, differs between the main and scheduler threads.
+
+- **`@stdlib none|ini|basic`** (`joy`, `joy~`): loads the vendored Joy library. It is opt-in, because `basic` redefines the builtin `transpose` and would change existing patches. The library is found from the external's own path (`<package>/externals/NAME.mxo`, or `NAME.mxe64` on Windows), so Max's search path is not involved. The Windows lookup is untested: no Windows build exists yet.
+
+- **`load <file>`** (`joy`): runs a Joy file found by Max's file search. Joy's own `include` also searches the patcher's folder, the package's `examples/` and the Joy library, after the current directory, which in Max is rarely the patch's. `examples/` is added so `include` finds what `load` finds there.
+
 - **`joy_code`**: an in-patch editor for `joy`, `joy~` and `dsp_graph~`, ported from `py_code` with its LSP client removed. `@dialect joy` parses with the vendored `tree-sitter-joy`; `@dialect dsp` with a new `tree-sitter-joydsp` grammar (`joy_code/grammars/`). The DSP dialect gets its own grammar because `tree-sitter-joy` reads `let | a b |` as an error and has no line-ended `def`. A Joy unit ends at a top-level `.`, a DSP definition at a newline. Highlight roles and completion come from the interpreter's primitive table (via `joy_code/tools/gen_joy_words.py`) and from libdsp's new `dsp_builtin_name`, not a hand-kept list. A Joy primitive counts as a combinator when its signature quotes a program (`[P]`, `[body]`). Opening a `.joy` or `.dsp` file sets `@dialect`. In DSP mode the editor refuses Finder drops, because the dialect has no string literal to hold a path.
 
 - **`code <text>`** message (`joy`, `joy~`, `dsp_graph~`): takes an editor block as one symbol. The DSP objects split the block with libdsp's new `dsp_code_split`. It strips `#` comments anywhere on a line, because the RPN tokenizer has none. The `def` lines go to a copy of the function table, which replaces the original only if every line parses. In `joy~`, a block with no `def` line that fails to compile as DSP runs as Joy from the raw text, since a `#` may sit inside a Joy string.
@@ -103,6 +111,10 @@
 
 ### Fixed
 
+- **A Joy string could not be sent from a message box** (`joy`, `joy~`). Max drops plain quotes, so a string needs `\"demo.joy\"`. `atom_gettext` then escaped that quote again, so Joy received `\"demo.joy\"` and no string. The text is now built with `OBEX_UTIL_ATOM_GETTEXT_NOESCAPE`.
+
+- Joy error messages lose their trailing newline in the Max console and on the error outlet; the outlet symbol carried it.
+
 - **Joy text with several statements** (`joy`, `joy~`): only the first `.`-terminated statement ran. The rest stayed in the scanner's pushback and ran ahead of the next message. `joy_eval_string_keep` is replaced by `joy_eval_keep` (`joy_core/joy_max_bridge.h`), which reads to the end of the text and drops the unread rest after an error.
 
 - **Definitions lost at the first collection** (`joy`, `joy~`): a `DEFINE` body was allocated in collected memory, but the collector traces only from the stack and program roots, so it copied the body away. Later calls ran freed nodes: wrong results, or a hang. `[] 100 [ramp] times` with a float-heavy `ramp` left 11 items, not one. Definitions now go below `mem_low`, as in Joy's `repl`, which means a definition resets the stack, as it does in Joy.
@@ -170,6 +182,8 @@
 - **Stale `joy_tilde.c` comment**: `joy_tilde_dsp_msg` comment block updated to reflect the full current token set.
 
 ### Tests
+
+- `patchers/tests/*.maxpat`: manual checks of `[joy]` in Max, one per feature (`time_limit`, `recursion`, `stdlib`, `files`, `messages`), each row with its expected result. They cover what `make test` cannot: Max threads, Max's file search, the console and the outlets.
 
 - `joy_code_tests` (112) joins `make test`: both grammars' highlighting, evaluation spans, indentation, vocabulary, and the editor core carried over from `py_code`. libdsp gains 5 tests (167 -> 172) for `dsp_code_split` and `dsp_builtin_name`; the latter compiles every builtin with its declared input count. `test_joy_lists` covers `joy_eval_keep`, including that nothing leaks into the next eval and that a definition survives 1000 uses across collections.
 
