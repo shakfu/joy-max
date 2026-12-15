@@ -61,3 +61,8 @@ $"Hello ${myval}!" "Hello world!" =.
 LIBRA five == 5.
 $"five=${five}" "five=5" =.
 
+
+(* $ before a digit starts a word, not a number: the scanner looped on it *)
+[$1] first name "$1" =.
+[$-1] first name "$-1" =.
+[$x] first name "$x" =.

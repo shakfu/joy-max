@@ -668,13 +668,23 @@ static void set_defaults(t_joy_code *x) {
 	x->tabwidth = 4;
 	x->linenumbers = x->titlebar = x->matchbrackets = x->wrap = x->blink = 1;
 	x->completion = x->statusbar = x->autoclose = x->autoload = 1;
-	x->readonly = x->autowrite = 0;
+	x->readonly = x->autowrite = x->autorun = 0;
 	x->blinkduration = 500;
 	x->scrollspeed = 3;
 	x->file = gensym("");
 	x->snippets = gensym("");
 	x->dialect = gensym("joy");
 	apply_theme(x, theme_at(0), nullptr);
+}
+
+/* bang: send the whole document, as Cmd-Shift-Return does with no selection */
+static void joy_code_bang(t_joy_code *x) {
+	const std::string text = x->st->ed.text();
+	if (text.empty())
+		return;
+	t_atom a;
+	atom_setsym(&a, gensym(text.c_str()));
+	outlet_anything((t_outlet *)x->outlet, gensym("code"), 1, &a);
 }
 
 static void *joy_code_new(t_symbol *s, long argc, t_atom *argv) {
@@ -705,6 +715,8 @@ static void *joy_code_new(t_symbol *s, long argc, t_atom *argv) {
 		load_file(x);
 	st.ready = true;
 	jbox_ready(&x->box);
+	if (x->autorun) /* deferred: the outlet has no connections yet */
+		defer_low(x, (method)joy_code_bang, nullptr, 0, nullptr);
 	return x;
 }
 
@@ -761,6 +773,7 @@ void ext_main(void *r) {
 	class_addmethod(c, (method)joy_code_notify, "notify", A_CANT, 0);
 	class_addmethod(c, (method)joy_code_assist, "assist", A_CANT, 0);
 	class_addmethod(c, (method)joy_code_themes, "themes", 0);
+	class_addmethod(c, (method)joy_code_bang, "bang", 0);
 
 	CLASS_ATTR_SYM(c, "theme", 0, t_joy_code, theme);
 	CLASS_ATTR_ACCESSORS(c, "theme", NULL, theme_set);
@@ -786,6 +799,7 @@ void ext_main(void *r) {
 	JC_FLAG("autoload", autoload, "1");
 	JC_FLAG("readonly", readonly, "0");
 	JC_FLAG("autowrite", autowrite, "0");
+	JC_FLAG("autorun", autorun, "0");
 
 	CLASS_ATTR_LONG(c, "blinkduration", 0, t_joy_code, blinkduration);
 	CLASS_ATTR_FILTER_CLIP(c, "blinkduration", 50, 5000);

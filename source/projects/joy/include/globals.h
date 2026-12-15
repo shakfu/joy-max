@@ -663,6 +663,8 @@ int tablesize(void);
 char* nickname(int ch);
 char* opername(int o);
 int operindex(pEnv env, proc_t proc);
+char* procname(pEnv env, proc_t proc, int nick);
+int addbuiltin(pEnv env, const char* name, proc_t proc);
 void inisymboltable(pEnv env); /* initialise */
 void addsymbol(pEnv env, Entry ent, int index);
 /* print.c */

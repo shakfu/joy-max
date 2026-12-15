@@ -6,13 +6,15 @@ Max/MSP externals for DSP programming with the Joy language and a compiled stack
 
 ### joy~
 
-Joy language DSP external. Dual mode operation:
+Joy language DSP external. `@lang` decides how `perform` and `code` read their text. Neither falls back to the other.
 
-- **`perform <expr>`** -- tries compiled DSP graph first, falls back to Joy interpreter (buffer mode).
+- **`perform <code>`**, `@lang joy` (default) -- clears the stack and runs Joy. If the code calls `graph`, that DSP graph plays. Otherwise the values left on the stack loop as buffers, one per outlet.
 
-- **`dsp <expr>`** -- compiles an RPN expression to a native DSP graph (no fallback, reports errors).
+- **`perform <expr>`**, `@lang dsp` -- compiles an RPN expression to a DSP graph.
 
-- **`bang`** -- re-evaluates the last perform expression.
+- **`dsp <expr>`** -- compiles an RPN expression whatever `@lang` is.
+
+- **`bang`** -- re-runs the last `perform` (`@lang joy`).
 
 - **`getbuf <name>`** / **`putbuf <name>`** -- copy a `buffer~` to and from the Joy stack. Other messages run as Joy and keep their results on the stack, so transforms compose across messages:
 
@@ -24,9 +26,53 @@ Joy language DSP external. Dual mode operation:
 
   `putbuf` resizes the `buffer~` to the lists' length, and checks everything before it changes the stack or the buffer. Both are limited to 1M frames per channel. Values are lists, not Joy vectors: `map`, `vscale` and `v+` take lists.
 
+Joy can write DSP code. `graph` compiles a string or a quotation as this object's graph:
+
+```text
+perform [110 sinosc] [220 sinosc + 0.05 *] concat graph
+```
+
 ### joy
 
 Joy interpreter. A message runs as Joy; results stay on the stack and the top goes out the left outlet. `load <file>` runs a Joy file found by Max's file search.
+
+### Joy words for Max (`joy`, `joy~`)
+
+| Word | Stack | |
+|------|-------|-|
+| `out` | X -> | send X out the message outlet (`joy`: left; `joy~`: info) |
+| `send` | X name -> | send X to `[receive name]` |
+| `post` | X -> | print X in the Max console |
+| `getbuf` | name -> L1 .. Ln | each `buffer~` channel as a list, channel 1 deepest |
+| `putbuf` | L1 .. Ln name -> | one list per channel, resizing the `buffer~` |
+| `graph` | expr -> | compile a string or a quotation as the DSP graph (`joy~` only) |
+| `fill` | L -> L' | replace each `$name` in L with the values `name` leaves |
+
+A name is a string or a quoted word: `"wt"` or `[wt]`. A Max message box strips double quotes, so there `"wt"` must be typed `\"wt\"`; `[wt]` needs no escape.
+
+A list led by a word or string is a message with that selector. One number is an int or float, an empty list a bang. `out` and `send` queue their messages and send them, in order, after the evaluation ends. A message that came back into the same object while Joy ran would re-enter the interpreter mid-builtin. Joy drives a `dsp_graph~` this way:
+
+```text
+[code 440 sinosc 0.3 *] [synth] send     -- to [r synth] -> [dsp_graph~]
+[param freq 220] [synth] send
+```
+
+Lead generated code with `code`. Otherwise a list whose first word is a `dsp_graph~` message, such as `param` or `stop`, runs that message.
+
+#### Quotations at the Max boundary
+
+A quotation given to `send`, `out`, `post` or `graph` is data: its words go out as names, not run. `graph` writes it as DSP text; nested lists are flattened, since `map` builds code as nested lists. A string inside it becomes one token or symbol. A `DEFINE`d word goes out as its name. To send its value, use `fill`, or build the list:
+
+```text
+DEFINE f == 220 ; osc == [220 sinosc].
+[param freq $f] fill [synth] send        -- param freq 220
+[$osc 0.1 *] fill graph                  -- 220 sinosc 0.1 *
+[param freq] f [] cons concat            -- [param freq 220], without fill
+```
+
+`fill` runs each `$name` on an empty stack and inserts every value it leaves, bottom first, in nested lists too. It is an error if `name` leaves nothing. A `$` before a digit is left alone: in a message box, `$1` to `$9` are Max's own arguments. Max replaces them only as whole atoms, so write `[ $1 $f ]`, with spaces; in `[$1` the `$1` is part of a symbol and stays. A word that generates DSP code should push a quotation, so the pieces join with `concat`.
+
+Joy runs on the main thread. A message from the scheduler thread (Overdrive) is queued there, so a long evaluation cannot delay timing and two threads never enter one interpreter.
 
 ### Joy attributes (`joy`, `joy~`)
 
@@ -47,6 +93,20 @@ Standalone compiled DSP graph external (no Joy dependency). Any message is compi
 in1 2000 0.707 svflp     -- SVF lowpass filter on input signal
 ```
 
+| Attribute | Default | |
+|-----------|---------|-|
+| `@chans` | `1` | voices, one mc channel per outlet each (1 to 64). Set in the object box; later changes have no effect. |
+| `@embed` | `0` | save the definitions, the expression and set param values with the patcher (`joy~` too, DSP side only) |
+
+With `@chans N`, each voice compiles the expression with `voice` = 0..N-1 and `voices` = N. Noise generators decorrelate per voice. Voice v reads channel `v mod n` of an inlet carrying n channels.
+
+```text
+[dsp_graph~ 1 1 @chans 4]
+voice 1 + 110 * sinosc 0.05 *     -- 110, 220, 330, 440 Hz on four channels
+```
+
+Compiles run on the main thread; a message from another thread is queued there. `param` applies at once from any thread. Params are the `pattr` value (`name value ...`), so `autopattr` and `pattrstorage` store and recall them. Inside `poly~`, set a header param from `thispoly~`: `def param v 0`, then `param v $1`.
+
 ### joy_code
 
 In-patch editor with tree-sitter highlighting, for `joy`, `joy~` and `dsp_graph~`. `@dialect` picks the grammar: `joy` (statements end with `.`) or `dsp` (the RPN language below, one `def` per line). Opening a `.joy` or `.dsp` file sets it. Each evaluation sends `code <text>` with newlines and comments intact.
@@ -57,12 +117,13 @@ In-patch editor with tree-sitter highlighting, for `joy`, `joy~` and `dsp_graph~
 | Cmd-Return | Joy: the items up to the next top-level `.`, so a `DEFINE` block goes whole. DSP: the `def` line, or the paragraph of expression lines |
 | Cmd-Shift-Return | the document |
 
-A selection always wins. The status bar shows the stack signature of the builtin at the caret, else the parse error on its line. Tab completes document names and builtins. The Joy builtins come from the interpreter's primitive table and the DSP builtins from libdsp, so new primitives appear without editing the editor. See `help/joy_code.maxhelp`.
+A selection always wins. `bang` sends the document. With `@autorun 1` the document is sent once the patcher has loaded, so a `[joy]`'s definitions come back on reopen; Joy's own state is not saved. The status bar shows the stack signature of the builtin at the caret, else the parse error on its line. Tab completes document names and builtins. The Joy builtins come from the interpreter's primitive table and the DSP builtins from libdsp, so new primitives appear without editing the editor. See `help/joy_code.maxhelp`.
 
 The `code` message:
 
 - `joy`: runs every statement, results kept on the stack. Text after the last `.` runs as if a `.` followed it. A definition resets the stack, as in Joy.
-- `dsp_graph~`, `joy~`: `#` starts a comment anywhere on a line. `def` lines define; the other lines join into one expression, compiled as a message would be (`joy~`: as `perform`). Definitions apply only if every line succeeds. In `joy~`, a block with no `def` line that fails to compile as DSP runs as Joy, unchanged.
+- `dsp_graph~`, and `joy~` with `@lang dsp`: `#` starts a comment anywhere on a line. `def` lines define; the other lines join into one expression, compiled as a message would be (`joy~`: as `perform`). Definitions apply only if every line succeeds.
+- `joy~` with `@lang joy`: the block runs as `perform`, unchanged.
 
 ## DSP Expression Language
 
@@ -87,6 +148,8 @@ Stack-based RPN (reverse Polish notation). Values are pushed onto a stack; opera
 | Params | `<number> param <name>` |
 | Units | `sr` (sample rate) `ms` (milliseconds -> samples) |
 | Inputs | `in1`..`in8` |
+| Buffers | `peek` `wave` `play` (read a `buffer~`) |
+| Voices | `voice` `voices` (see `@chans`) |
 
 Signatures for the newer nodes (inputs in stack order):
 
@@ -103,6 +166,11 @@ Signatures for the newer nodes (inputs in stack order):
 | `comb` | signal delay fb damp | feedback comb, one-pole damping in the loop, delay in samples |
 | `allpass` | signal delay gain | Schroeder allpass, delay in samples |
 | `counter` | trig max | counts rising edges from 0, wraps at `max` (`max` < 1: no wrap) |
+| `peek <name>` | index | channel 1 of `buffer~` name at a frame index, clamped to the buffer |
+| `wave <name>` | phase | the buffer as one wavetable cycle over phase 0..1: `440 phasor wave tbl` |
+| `play <name>` | trig rate | plays from the start on each rising trigger; rate 1 is the buffer's own sample rate |
+
+`peek`, `wave` and `play` interpolate linearly and read the buffer's size every block, so a resized or missing `buffer~` is safe; a missing one gives silence. The name must be an identifier (letters, digits, `_`; no leading digit).
 
 `comb` and `allpass` keep feedback inside the node, so the loop delay is exact to the sample. `fbread`/`fbwrite` loops are delayed by one signal vector. Feedback and allpass gains are clamped to +-0.999.
 
@@ -292,7 +360,15 @@ Requires the [Min-DevKit](https://github.com/Cycling74/min-devkit) (included as 
 make setup    # init submodules + symlink to Max Packages
 make build    # cmake build
 make test     # run unit tests
+make dist     # universal (arm64 + x86_64) build, signed, zipped to dist/joy-max.zip
+make notarize # submit dist/joy-max.zip; needs dist run with SIGN_ID set
 ```
+
+`make dist` signs ad hoc unless `SIGN_ID="Developer ID Application: ..."` is set; `make notarize` uses the notarytool keychain profile `NOTARY_PROFILE` (default `joy-max`). Windows is not built yet: the C11 atomics in libdsp need MSVC 17.5+ with `/experimental:c11atomics`, untested.
+
+`patchers/joy-max-demo.maxpat` demonstrates the Joy words, Joy-generated DSP code, a Joy sequencer, `pattr` presets, `buffer~` nodes, mc voices and `joy~`.
+
+Manual checks for what the unit tests cannot reach (threads, outlets, `buffer~`, mc, saved state) are in `patchers/tests/`.
 
 ## License
 

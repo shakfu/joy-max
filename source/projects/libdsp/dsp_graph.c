@@ -1649,6 +1649,107 @@ static void pull_counter(dsp_node* node, long n)
     node->state.counter.prev_trig = prev;
 }
 
+/* --- host sample tables (channel 1, linear interpolation) --- */
+
+/* Locks the node's table: samples, or NULL (then out is zeroed). */
+static const float* table_lock(dsp_node* node, long* frames, long* stride, double* tsr)
+{
+    const dsp_table_host* h = node->state.table.host;
+    *frames = 0; *stride = 1; *tsr = 0.0;
+    const float* s = h->lock(node->state.table.handle, frames, stride, tsr);
+    if (s && (*frames <= 0 || *stride <= 0)) {
+        h->unlock(node->state.table.handle);
+        s = NULL;
+    }
+    return s;
+}
+
+/* frame f in [0, frames), f1 the frame to interpolate towards */
+static inline double table_lerp(const float* s, long stride, long f, long f1, double frac)
+{
+    double a = s[f * stride];
+    return a + frac * ((double)s[f1 * stride] - a);
+}
+
+static void pull_peek(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    const double* x = node->in[0]->out;
+    double* out = node->out;
+    long frames, stride; double tsr;
+    const float* s = table_lock(node, &frames, &stride, &tsr);
+    if (!s) {
+        memset(out, 0, n * sizeof(double));
+        return;
+    }
+    double last = (double)(frames - 1);
+    for (long i = 0; i < n; i++) {
+        double p = x[i];
+        if (!(p > 0.0)) p = 0.0;           /* also NaN */
+        if (p > last) p = last;
+        long f = (long)p;
+        long f1 = f + 1 < frames ? f + 1 : f;
+        out[i] = table_lerp(s, stride, f, f1, p - (double)f);
+    }
+    node->state.table.host->unlock(node->state.table.handle);
+}
+
+static void pull_wave(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    const double* x = node->in[0]->out;
+    double* out = node->out;
+    long frames, stride; double tsr;
+    const float* s = table_lock(node, &frames, &stride, &tsr);
+    if (!s) {
+        memset(out, 0, n * sizeof(double));
+        return;
+    }
+    for (long i = 0; i < n; i++) {
+        double ph = x[i] - floor(x[i]);
+        if (!(ph >= 0.0 && ph < 1.0)) ph = 0.0;  /* NaN, or rounding to 1 */
+        double p = ph * (double)frames;
+        long f = (long)p;
+        if (f >= frames) f = frames - 1;
+        long f1 = f + 1 < frames ? f + 1 : 0;
+        out[i] = table_lerp(s, stride, f, f1, p - (double)f);
+    }
+    node->state.table.host->unlock(node->state.table.handle);
+}
+
+static void pull_play(dsp_node* node, long n)
+{
+    dsp_pull(node->in[0], n);
+    dsp_pull(node->in[1], n);
+    const double* trig = node->in[0]->out;
+    const double* rate = node->in[1]->out;
+    double* out = node->out;
+    double pos = node->state.table.pos;
+    double prev = node->state.table.prev_trig;
+    long frames, stride; double tsr;
+    const float* s = table_lock(node, &frames, &stride, &tsr);
+    double k = (s && tsr > 0.0) ? tsr * node->state.table.inv_sr : 1.0;
+
+    for (long i = 0; i < n; i++) {
+        if (trig[i] > 0.0 && prev <= 0.0)
+            pos = 0.0;
+        prev = trig[i];
+        if (s && pos >= 0.0 && pos < (double)frames) {
+            long f = (long)pos;
+            long f1 = f + 1 < frames ? f + 1 : f;
+            out[i] = table_lerp(s, stride, f, f1, pos - (double)f);
+            pos += rate[i] * k;
+            if (pos < 0.0) pos = -1.0;      /* reversed past the start: stop */
+        } else {
+            out[i] = 0.0;
+        }
+    }
+    if (s)
+        node->state.table.host->unlock(node->state.table.handle);
+    node->state.table.pos = pos;
+    node->state.table.prev_trig = prev;
+}
+
 /* ---- op table for stateless ops ---- */
 
 typedef struct {
@@ -1866,6 +1967,28 @@ static const dsp_stateful_entry dsp_stateful_table[] = {
 
 #define DSP_STATEFUL_TABLE_LEN (sizeof(dsp_stateful_table) / sizeof(dsp_stateful_table[0]))
 
+/* Mix the voice into a noise node's seed; voice 0 keeps the seed unchanged. */
+static void seed_voice(dsp_node* nd, int voice)
+{
+    if (voice == 0) return;
+    uint64_t v = (uint64_t)(unsigned)voice * 0xD1B54A32D192ED03ULL;
+    uint64_t* r = NULL;
+    switch (nd->type) {
+    case DSP_NOISE: r = &nd->state.rng_state; break;
+    case DSP_PINK:  r = &nd->state.pink.rng; break;
+    case DSP_BROWN: r = &nd->state.brown.rng; break;
+    case DSP_DUST:  r = &nd->state.dust.rng; break;
+    default: return;
+    }
+    *r ^= v;
+    if (*r == 0) *r = GOLDEN;   /* xorshift state must not be 0 */
+}
+
+static int is_table_node(dsp_node_type t)
+{
+    return t == DSP_PEEK || t == DSP_WAVE || t == DSP_PLAY;
+}
+
 static int node_has_delay_buf(dsp_node_type t)
 {
     return t == DSP_DELAY || t == DSP_DELAYF || t == DSP_DELAYC ||
@@ -1898,7 +2021,7 @@ static int is_fb_sym(const char* s)
 static int is_reserved(const char* s)
 {
     static const char* kw[] = {
-        "let", "param", "sr", "ms",
+        "let", "param", "sr", "ms", "peek", "wave", "play",
         "dup", "swap", "pop", "drop", "over", "rot", "nip", "tuck", "dup2",
     };
     for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
@@ -1911,9 +2034,16 @@ static int is_ident(const char* s)
     return isalpha((unsigned char)s[0]) || s[0] == '_';
 }
 
-/* names of stateless ops and stateful nodes */
+static int is_voice_sym(const char* s)
+{
+    return strcmp(s, "voice") == 0 || strcmp(s, "voices") == 0;
+}
+
+/* names of stateless ops, stateful nodes and voice/voices */
 static int is_builtin(const char* s)
 {
+    if (is_voice_sym(s))
+        return 1;
     for (size_t i = 0; i < DSP_OP_TABLE_LEN; i++)
         if (strcmp(s, dsp_op_table[i].name) == 0 ||
             (dsp_op_table[i].alias && strcmp(s, dsp_op_table[i].alias) == 0))
@@ -1985,6 +2115,18 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
                        const dsp_func_table* funcs,
                        char* err, int errlen)
 {
+    return dsp_compile_ex(expr, sr, vs, funcs, NULL, err, errlen);
+}
+
+dsp_graph* dsp_compile_ex(const char* expr, double sr, long vs,
+                          const dsp_func_table* funcs,
+                          const dsp_compile_options* opts,
+                          char* err, int errlen)
+{
+    const int voice = opts ? opts->voice : 0;
+    const int voices = opts && opts->voices >= 1 ? opts->voices : 1;
+    const dsp_table_host* tables = opts ? opts->tables : NULL;
+
     if (!expr || !expr[0]) {
         set_err(err, errlen, "empty expression");
         return NULL;
@@ -1998,6 +2140,7 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
     memset(g, 0, sizeof(dsp_graph));
     g->sample_rate = sr;
     g->vector_size = vs;
+    g->tables = tables;
 
     /* compile-time stack of node pointers */
     dsp_node* stack[DSP_MAX_NODES];
@@ -2304,6 +2447,39 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
             continue;
         }
 
+        /* host tables: <index> peek <name>, <phase> wave <name>, <trig> <rate> play <name> */
+        if (strcmp(sym, "peek") == 0 || strcmp(sym, "wave") == 0 || strcmp(sym, "play") == 0) {
+            char kw[8];
+            strcpy(kw, sym);
+            int kw_depth = tok_depth;
+            dsp_token name_tok;
+            NEXT_NAME_TOKEN(name_tok, kw_depth, kw);
+            if (name_tok.type != TOK_SYMBOL || !is_ident(name_tok.symbol)) {
+                set_err(err, errlen, "'%s' must be followed by a table name", kw);
+                goto fail;
+            }
+            if (!tables) {
+                set_err(err, errlen, "'%s': no sample tables in this context", kw);
+                goto fail;
+            }
+            dsp_node* nd = ALLOC_NODE();
+            nd->type = kw[0] == 'p' ? (kw[1] == 'e' ? DSP_PEEK : DSP_PLAY) : DSP_WAVE;
+            nd->pull = nd->type == DSP_PEEK ? pull_peek : nd->type == DSP_WAVE ? pull_wave : pull_play;
+            nd->n_inputs = nd->type == DSP_PLAY ? 2 : 1;
+            nd->state.table.host = tables;
+            nd->state.table.pos = -1.0;
+            nd->state.table.inv_sr = 1.0 / sr;
+            nd->state.table.handle = tables->acquire(tables->host, name_tok.symbol);
+            if (!nd->state.table.handle) {
+                set_err(err, errlen, "'%s': cannot use table '%s'", kw, name_tok.symbol);
+                goto fail;
+            }
+            for (int k = nd->n_inputs - 1; k >= 0; k--)
+                POP_NODE(nd->in[k]);
+            PUSH_NODE(nd);
+            continue;
+        }
+
         /* milliseconds -> samples */
         if (strcmp(sym, "ms") == 0) {
             dsp_node* nd = ALLOC_NODE();
@@ -2346,6 +2522,18 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
         }
         if (bound) continue;
 
+        /* voice index and voice count from the compile options. Builtins, not
+         * keywords: a let or def named voice (as in older patches) wins. */
+        if (is_voice_sym(sym)) {
+            dsp_node* nd = ALLOC_NODE();
+            nd->type = DSP_CONST;
+            nd->pull = pull_const;
+            nd->n_inputs = 0;
+            nd->state.constant = (double)(sym[5] == 's' ? voices : voice);
+            PUSH_NODE(nd);
+            continue;
+        }
+
         /* stateless ops */
         const dsp_op_entry* op = NULL;
         for (int ti = 0; ti < (int)DSP_OP_TABLE_LEN; ti++) {
@@ -2383,6 +2571,7 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
                 set_err(err, errlen, "'%s' buffer allocation failed", sym);
                 goto fail;
             }
+            seed_voice(nd, voice);
             for (int k = se->n_inputs - 1; k >= 0; k--)
                 POP_NODE(nd->in[k]);
             PUSH_NODE(nd);
@@ -2606,10 +2795,13 @@ void dsp_graph_process(dsp_graph* g,
 void dsp_graph_free(dsp_graph* g)
 {
     if (!g) return;
-    /* free delay buffers */
+    /* free delay buffers, release host tables */
     for (int i = 0; i < g->node_count; i++) {
-        if (node_has_delay_buf(g->nodes[i].type) && g->nodes[i].state.delay.buf)
-            DSP_FREE(g->nodes[i].state.delay.buf);
+        dsp_node* nd = &g->nodes[i];
+        if (node_has_delay_buf(nd->type) && nd->state.delay.buf)
+            DSP_FREE(nd->state.delay.buf);
+        if (is_table_node(nd->type) && nd->state.table.handle)
+            nd->state.table.host->release(nd->state.table.host->host, nd->state.table.handle);
     }
     /* free feedback bus buffers */
     for (int i = 0; i < DSP_MAX_FB_BUSES; i++) {
@@ -2694,9 +2886,18 @@ dsp_graph* dsp_slot_get(dsp_graph_slot* s)
     return atomic_load(&s->live);
 }
 
+dsp_graph* dsp_slot_exchange(dsp_graph_slot* s, dsp_graph* g)
+{
+    return atomic_exchange(&s->live, g);
+}
+
 void dsp_slot_replace(dsp_graph_slot* s, dsp_graph* g)
 {
-    dsp_graph* old = atomic_exchange(&s->live, g);
+    dsp_slot_retire(s, dsp_slot_exchange(s, g));
+}
+
+void dsp_slot_retire(dsp_graph_slot* s, dsp_graph* old)
+{
     if (!old) return;
     /* A block that loaded old started (odd epoch) before the exchange. If the
      * epoch read here is odd, wait for it to change: that block has ended.
@@ -2743,6 +2944,10 @@ static int define_param(dsp_func_table* ft, const char* body, char* err, int err
     if (nt.type != TOK_SYMBOL || !is_ident(nt.symbol) ||
         vt.type != TOK_NUMBER || et.type != TOK_END) {
         set_err(err, errlen, "def param: expected '<name> <number>'");
+        return 0;
+    }
+    if (!isfinite(vt.number)) { /* dsp_func_table_text could not print it back */
+        set_err(err, errlen, "def param: default must be finite");
         return 0;
     }
     const char* name = nt.symbol;
@@ -2964,6 +3169,28 @@ int dsp_func_load_text(dsp_func_table* ft, const char* text,
     return count;
 }
 
+int dsp_func_table_text(const dsp_func_table* ft, char* out, int outlen)
+{
+    if (!out || outlen < 1) return -1;
+    out[0] = '\0';
+    if (!ft) return 0;
+    int len = 0;
+    for (int i = 0; i < ft->param_count + ft->count; i++) {
+        int k = i < ft->param_count
+            ? snprintf(out + len, outlen - len, "def param %s %.17g\n",
+                       ft->params[i].name, ft->params[i].deflt)
+            : snprintf(out + len, outlen - len, "def %s %s\n",
+                       ft->funcs[i - ft->param_count].name,
+                       ft->funcs[i - ft->param_count].body);
+        if (k < 0 || k >= outlen - len) {
+            out[0] = '\0';
+            return -1;
+        }
+        len += k;
+    }
+    return len;
+}
+
 int dsp_code_split(dsp_func_table* ft, const char* text,
                    char* expr, int exprlen, char* err, int errlen)
 {
@@ -3030,12 +3257,17 @@ int dsp_code_split(dsp_func_table* ft, const char* text,
 const char* dsp_builtin_name(int i, int* n_inputs)
 {
     static const char* const extra[] = {
-        "let", "param", "sr", "ms",
+        "let", "param", "sr", "ms", "voice", "voices",
         "dup", "swap", "pop", "drop", "over", "rot", "nip", "tuck", "dup2",
         "in1", "in2", "in3", "in4", "in5", "in6", "in7", "in8",
         "fbread1", "fbread2", "fbread3", "fbread4",
         "fbwrite1", "fbwrite2", "fbwrite3", "fbwrite4",
     };
+    /* table readers: stack inputs, then a name token */
+    static const struct { const char* name; int n; } tables[] = {
+        { "peek", 1 }, { "wave", 1 }, { "play", 2 },
+    };
+    const int n_tables = (int)(sizeof(tables) / sizeof(tables[0]));
     const int n_extra = (int)(sizeof(extra) / sizeof(extra[0]));
     if (n_inputs) *n_inputs = -1;
     if (i < 0) return NULL;
@@ -3058,5 +3290,25 @@ const char* dsp_builtin_name(int i, int* n_inputs)
         return dsp_stateful_table[i].name;
     }
     i -= (int)DSP_STATEFUL_TABLE_LEN;
+    if (i < n_tables) {
+        if (n_inputs) *n_inputs = tables[i].n;
+        return tables[i].name;
+    }
+    i -= n_tables;
     return i < n_extra ? extra[i] : NULL;
+}
+
+int dsp_format_number(char* buf, size_t n, double v)
+{
+    char tmp[40];
+    if (!isfinite(v))
+        return snprintf(buf, n, "%s", isnan(v) ? "nan" : v < 0 ? "-inf" : "inf");
+    for (int digits = 15; digits <= 17; digits++) {
+        snprintf(tmp, sizeof tmp, "%.*g", digits, v);
+        if (strtod(tmp, NULL) == v)
+            break;
+    }
+    if (!strpbrk(tmp, ".e"))
+        strcat(tmp, ".0");
+    return snprintf(buf, n, "%s", tmp);
 }

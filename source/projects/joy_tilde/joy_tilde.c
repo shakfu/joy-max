@@ -16,10 +16,13 @@
  *  The output buffer is a waveform that cycles continuously.
  *  Send new perform code or bang to recompute.
  *
- *  Two modes:
- *    perform <expr>       -- tries DSP compile first, falls back to Joy eval
- *    code <text>          -- editor block: def lines define, other lines run as perform
- *    dsp <expr>           -- compile RPN expression to native DSP graph (no fallback)
+ *  @lang (joy or dsp) says how perform and code read their text:
+ *    perform <text>       -- joy: run Joy; the graph word compiles DSP, or the
+ *                            values left on the stack loop as a buffer.
+ *                            dsp: compile the text as a DSP graph.
+ *    code <text>          -- editor block, read as perform reads it; in dsp,
+ *                            def lines define and the rest compiles
+ *    dsp <expr>           -- compile RPN expression to native DSP graph
  *    param <name> <value> -- set a named DSP graph param without recompiling
  *    param <name> default -- restore one param to its default
  *    params               -- list params: "param <name> <value>" on info outlet
@@ -30,10 +33,14 @@
  *
  *  Usage:
  *    [joy~ 1 1]                                  -- 1 in, 1 out
- *    perform 0.0 6.283185 512 vlinspace [sin] map -- sin wavetable
+ *    perform 0.0 6.283185 512 vlinspace [sin] map -- sin wavetable (@lang joy)
+ *    perform "440 sinosc 0.3 *" graph             -- DSP built by Joy (@lang joy)
  *    dsp 440 sinosc 0.3 *                         -- compiled sine osc
  *    dsp in1 0.5 *                                -- scale input signal
  *    stop                                         -- silence
+ *
+ *  Joy and the DSP compile run on the main thread; a message from another
+ *  thread is deferred there. param is the exception: it sets the value at once.
  */
 
 #include "ext.h"
@@ -44,7 +51,10 @@
 #include "joy/joy.h"
 #include "joy_max_bridge.h"
 #include "joy_max_files.h"
+#include "joy_max_words.h"
 #include "dsp_graph.h"
+#include "dsp_graph_max.h"
+#include "max_atoms_text.h"
 #include "joy_lists.h"
 
 #include <stdatomic.h>
@@ -52,14 +62,23 @@
 #define JOY_TILDE_MAX_IO        8
 #define JOY_TILDE_CODE_BUF      4096
 #define JOY_TILDE_ERR_BUF       256
-#define JOY_TILDE_MAX_BUF_LEN   (1 << 20) /* 1M samples max per channel */
+#define JOY_TILDE_MAX_BUF_LEN   JM_MAX_BUF_LEN /* samples per channel */
+
+/* Joy and the graph swap are not thread-safe: run on the main thread */
+#define JOY_ON_MAIN(fn, s, argc, argv)                                        \
+    do {                                                                       \
+        if (!systhread_ismainthread()) {                                       \
+            defer_low(x, (method)(fn), (s), (short)(argc), (argv));            \
+            return;                                                            \
+        }                                                                      \
+    } while (0)
 
 /* ---------- object struct ---------- */
 
 typedef struct _joy_tilde {
     t_pxobject  ob;
     JoyContext* ctx;
-    JoyIO       io;
+    jm_host     host;      /* Joy's I/O and the words that act on Max */
 
     long        num_inputs;
     long        num_outputs;
@@ -67,6 +86,8 @@ typedef struct _joy_tilde {
     long        vector_size;
 
     char        perform_code[JOY_TILDE_CODE_BUF];
+    char        graph_code[JOY_TILDE_CODE_BUF]; /* the live graph's expression */
+    int         graphed;                       /* the graph word ran in this perform */
     atomic_int  has_perform;                   /* read by perform64 */
 
     /*
@@ -83,11 +104,14 @@ typedef struct _joy_tilde {
     /* DSP graph mode: compiled expression graph for real-time processing */
     dsp_graph_slot slot;
     dsp_func_table funcs;
+    dgm_host    dsp_host;  /* buffer~ tables, param lock */
 
     void*       info_outlet;
     long        verbose;
     long        timeout;   /* ms per eval; 0 = none */
     t_symbol*   stdlib;    /* none, ini or basic */
+    t_symbol*   lang;      /* joy or dsp: how perform and code read text */
+    long        embed;     /* save the DSP graph's code and params */
     char        patcher_dir[MAX_PATH_CHARS]; /* in the include search */
 
     char        last_error[JOY_TILDE_ERR_BUF];
@@ -124,6 +148,14 @@ static void  joy_tilde_load(t_joy_tilde* x, t_symbol* s);
 static void  joy_tilde_load_file(t_joy_tilde* x, const char* filename);
 static void  joy_tilde_getbuf(t_joy_tilde* x, t_symbol* name);
 static void  joy_tilde_putbuf(t_joy_tilde* x, t_symbol* name);
+static void  joy_tilde_stdlib_load(t_joy_tilde* x, t_symbol* level);
+static void  joy_tilde_notify(t_joy_tilde* x, t_symbol* s, t_symbol* msg, void* sender, void* data);
+static void  joy_tilde_appendtodictionary(t_joy_tilde* x, t_dictionary* d);
+static t_max_err joy_tilde_getvalueof(t_joy_tilde* x, long* ac, t_atom** av);
+static t_max_err joy_tilde_setvalueof(t_joy_tilde* x, long ac, t_atom* av);
+static int   joy_tilde_graph_word(t_object* owner, const char* expr, char* err, size_t errlen);
+static int   joy_tilde_try_dsp(t_joy_tilde* x, const char* text, char* err);
+static void  joy_tilde_eval(t_joy_tilde* x, const char* code);
 
 /* I/O callbacks */
 static void  tilde_io_write_char(void* user_data, int ch);
@@ -172,6 +204,10 @@ void ext_main(void* r)
     class_addmethod(c, (method)joy_tilde_load,      "load",     A_SYM, 0);
     class_addmethod(c, (method)joy_tilde_getbuf,    "getbuf",   A_SYM, 0);
     class_addmethod(c, (method)joy_tilde_putbuf,    "putbuf",   A_SYM, 0);
+    class_addmethod(c, (method)joy_tilde_notify,    "notify",   A_CANT, 0);
+    class_addmethod(c, (method)joy_tilde_appendtodictionary, "appendtodictionary", A_CANT, 0);
+    class_addmethod(c, (method)joy_tilde_getvalueof, "getvalueof", A_CANT, 0);
+    class_addmethod(c, (method)joy_tilde_setvalueof, "setvalueof", A_CANT, 0);
     class_addmethod(c, (method)joy_tilde_assist,    "assist",   A_CANT, 0);
 
     CLASS_ATTR_LONG(c, "verbose", 0, t_joy_tilde, verbose);
@@ -186,6 +222,15 @@ void ext_main(void* r)
     CLASS_ATTR_ACCESSORS(c, "stdlib", NULL, joy_tilde_stdlib_set);
     CLASS_ATTR_ENUM(c, "stdlib", 0, "none ini basic");
     CLASS_ATTR_LABEL(c, "stdlib", 0, "Joy Library");
+
+    CLASS_ATTR_SYM(c, "lang", 0, t_joy_tilde, lang);
+    CLASS_ATTR_ENUM(c, "lang", 0, "joy dsp");
+    CLASS_ATTR_LABEL(c, "lang", 0, "perform/code Language");
+    CLASS_ATTR_DEFAULT_SAVE(c, "lang", 0, "joy");
+
+    CLASS_ATTR_LONG(c, "embed", 0, t_joy_tilde, embed);
+    CLASS_ATTR_STYLE_LABEL(c, "embed", 0, "onoff", "Save DSP Code With Patcher");
+    CLASS_ATTR_DEFAULT_SAVE(c, "embed", 0, "0");
 
     class_dspinit(c);
     class_register(CLASS_BOX, c);
@@ -205,6 +250,8 @@ static void* joy_tilde_new(t_symbol* s, long argc, t_atom* argv)
     x->verbose     = 0;
     x->timeout     = JOY_DEFAULT_TIMEOUT_MS;
     x->stdlib      = gensym("none");
+    x->lang        = gensym("joy");
+    x->embed       = 0;
     strcpy(x->patcher_dir, ".");
 
     long npos = attr_args_offset((short)argc, argv);
@@ -220,15 +267,18 @@ static void* joy_tilde_new(t_symbol* s, long argc, t_atom* argv)
 
     /* info outlet (non-signal, rightmost) */
     x->info_outlet = outlet_new((t_object*)x, NULL);
+    jm_host_init(&x->host, (t_object*)x, x->info_outlet, joy_tilde_graph_word);
+    dgm_init(&x->dsp_host, (t_object*)x);
 
     /* signal outlets (right to left) */
     for (long i = 0; i < x->num_outputs; i++)
         outlet_new((t_object*)x, "signal");
 
     x->perform_code[0] = '\0';
+    x->graph_code[0]   = '\0';
     atomic_store(&x->has_perform, 0);
-    x->sample_rate     = 44100.0;
-    x->vector_size     = 64;
+    x->sample_rate     = sys_getsr() > 0 ? sys_getsr() : 44100.0;
+    x->vector_size     = sys_getblksize() > 0 ? sys_getblksize() : 64;
     x->last_error[0]   = '\0';
     x->phase           = 0;
     atomic_store(&x->active_buf, 0);
@@ -251,6 +301,19 @@ static void* joy_tilde_new(t_symbol* s, long argc, t_atom* argv)
     if (npos >= 3 && atom_gettype(argv + 2) == A_SYM)
         joy_tilde_load_file(x, atom_getsym(argv + 2)->s_name);
 
+    /* a saved patcher: DSP definitions, the graph's expression, param values */
+    t_dictionary* d = dgm_saved_dictionary();
+    const char* saved = dgm_saved_code(d);
+    if (saved) {
+        char expr[JOY_TILDE_CODE_BUF], err[JOY_TILDE_ERR_BUF];
+        if (dsp_code_split(&x->funcs, saved, expr, JOY_TILDE_CODE_BUF, err, JOY_TILDE_ERR_BUF) < 0)
+            object_error((t_object*)x, "saved code: %s", err);
+        else if (expr[0] && joy_tilde_try_dsp(x, expr, err))
+            dgm_restore_params(&x->dsp_host, d, &x->slot, 1);
+        else if (expr[0])
+            object_error((t_object*)x, "saved code: %s", err);
+    }
+
     return x;
 }
 
@@ -258,6 +321,8 @@ static void joy_tilde_free(t_joy_tilde* x)
 {
     dsp_free((t_pxobject*)x);
     dsp_slot_replace(&x->slot, NULL);
+    dgm_free(&x->dsp_host);
+    jm_host_clear(&x->host);
     if (x->ctx)
         joy_destroy(x->ctx);
     for (int b = 0; b < 2; b++)
@@ -269,8 +334,15 @@ static void joy_tilde_free(t_joy_tilde* x)
 /* swap in a compiled graph, keeping runtime param values from the old one */
 static void joy_tilde_install(t_joy_tilde* x, dsp_graph* g)
 {
-    dsp_graph_inherit_params(g, dsp_slot_get(&x->slot));
-    dsp_slot_replace(&x->slot, g);
+    dgm_install(&x->dsp_host, &x->slot, &g, 1);
+}
+
+/* Compile text with this object's functions and buffer~ tables. */
+static dsp_graph* joy_tilde_compile(t_joy_tilde* x, const char* text, double sr, long vs,
+                                    char* err)
+{
+    dsp_compile_options opts = { 0, 1, &x->dsp_host.api };
+    return dsp_compile_ex(text, sr, vs, &x->funcs, &opts, err, DSP_ERR_BUF);
 }
 
 /* ---------- assist ---------- */
@@ -300,11 +372,10 @@ static void joy_tilde_dsp64(t_joy_tilde* x, t_object* dsp64, short* count,
     x->phase       = 0;
 
     /* recompile DSP graph if active (sample rate or vector size may have changed) */
-    if (dsp_slot_get(&x->slot) && x->perform_code[0]) {
+    if (dsp_slot_get(&x->slot) && x->graph_code[0]) {
         char dsp_err[DSP_ERR_BUF];
-        dsp_graph* new_graph = dsp_compile(x->perform_code, samplerate,
-                                           maxvectorsize, &x->funcs,
-                                           dsp_err, DSP_ERR_BUF);
+        dsp_graph* new_graph = joy_tilde_compile(x, x->graph_code, samplerate,
+                                                 maxvectorsize, dsp_err);
         if (new_graph) {
             joy_tilde_install(x, new_graph);
         } else {
@@ -384,6 +455,7 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
 {
     if (s == gensym(""))
         return;
+    JOY_ON_MAIN(joy_tilde_anything, s, argc, argv);
 
     if (!x->ctx) {
         object_error((t_object*)x, "no interpreter context");
@@ -393,7 +465,7 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
     /* check for "perform" message */
     if (s == gensym("perform")) {
         if (argc < 1) {
-            object_error((t_object*)x, "perform requires Joy code");
+            object_error((t_object*)x, "perform requires code");
             return;
         }
 
@@ -455,19 +527,27 @@ static void joy_tilde_anything(t_joy_tilde* x, t_symbol* s, long argc, t_atom* a
     if (x->verbose)
         object_post((t_object*)x, "eval: %s", code);
 
+    joy_tilde_eval(x, code);
+}
+
+/* Run Joy code, then send what out and send queued. */
+static void joy_tilde_eval(t_joy_tilde* x, const char* code)
+{
     jm_patcher_dir((t_object*)x, x->patcher_dir);
     joy_eval_keep(x->ctx, code);
+    jm_flush(&x->host);
 }
 
 static void joy_tilde_bang(t_joy_tilde* x)
 {
+    JOY_ON_MAIN(joy_tilde_bang, NULL, 0, NULL);
     if (x->perform_code[0] == '\0') {
         object_error((t_object*)x, "no perform code set");
         return;
     }
 
-    /* in DSP graph mode, bang is a no-op (graph is stateful/continuous) */
-    if (dsp_slot_get(&x->slot))
+    /* a DSP graph is continuous: bang re-runs only Joy perform code */
+    if (x->lang == gensym("dsp"))
         return;
 
     joy_tilde_eval_perform(x, x->perform_code);
@@ -476,23 +556,12 @@ static void joy_tilde_bang(t_joy_tilde* x)
 /*
  * dsp message -- compile an RPN expression to a native DSP graph.
  *
- * This is NOT Joy. It's a minimal postfix DSP language:
- *   numbers, in1..in8, arithmetic (+,-,*,/,pow,min,max,mod,clip,mix),
- *   comparisons (gt,lt,gte,lte,eq,neq),
- *   unary (neg,abs,sin,cos,tan,atan,tanh,exp,log,sqrt,wrap,fold,floor,ceil,round,sign,
- *   db2a,a2db,mtof,ftom), binary (atan2,hypot),
- *   generators (sinosc,phasor,syncphasor,impulse,noise,pink,brown,dust,tri,saw,pulse,sawbl,pulsebl),
- *   envelopes (decay,line,ar,adsr,follow),
- *   filters (onepole,hp1,lag,slew,svflp,svfhp,svfbp,svfnotch,biquad,peq,lowshelf,highshelf,ladder),
- *   delay (delay,delayf,delayc,comb,allpass), utilities (sah,latch,counter),
- *   stack (dup,swap,pop,over,rot,nip,tuck,dup2), feedback (fbread1-4,fbwrite1-4),
- *   bindings (let), params (param), units (sr,ms), functions (def,undef,cleardef).
- *
- * The compiled graph runs in the audio thread with zero allocation.
+ * This is NOT Joy: see the DSP Expression Language in README.md. The
+ * compiled graph runs in the audio thread with zero allocation.
  */
 static void joy_tilde_dsp_msg(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
 {
-    (void)s;
+    JOY_ON_MAIN(joy_tilde_dsp_msg, s, argc, argv);
 
     if (argc < 1) {
         object_error((t_object*)x, "dsp requires an expression");
@@ -509,43 +578,27 @@ static void joy_tilde_dsp_msg(t_joy_tilde* x, t_symbol* s, long argc, t_atom* ar
         return;
     }
 
-    /* save expression for recompilation on sr/vs change */
-    strncpy(x->perform_code, text, JOY_TILDE_CODE_BUF - 1);
-    x->perform_code[JOY_TILDE_CODE_BUF - 1] = '\0';
-
     char dsp_err[DSP_ERR_BUF];
-    dsp_graph* new_graph = dsp_compile(text, x->sample_rate,
-                                       x->vector_size, &x->funcs,
-                                       dsp_err, DSP_ERR_BUF);
-    sysmem_freeptr(text);
-
-    if (!new_graph) {
+    if (!joy_tilde_try_dsp(x, text, dsp_err))
         object_error((t_object*)x, "dsp compile error: %s", dsp_err);
-        return;
-    }
-
-    joy_tilde_install(x, new_graph);
-    atomic_store(&x->has_perform, 1);
-
-    if (x->verbose)
-        object_post((t_object*)x, "DSP graph compiled (%d nodes)",
-                    new_graph->node_count);
+    sysmem_freeptr(text);
 }
 
 static void joy_tilde_stop(t_joy_tilde* x)
 {
-    dsp_slot_replace(&x->slot, NULL);
+    JOY_ON_MAIN(joy_tilde_stop, NULL, 0, NULL);
+    joy_tilde_install(x, NULL);
     atomic_store(&x->has_perform, 0);
     x->perform_code[0] = '\0';
+    x->graph_code[0] = '\0';
     atomic_store(&x->phase_reset, 1);
     if (x->verbose)
         object_post((t_object*)x, "stopped (output silence)");
 }
 
-/* param <name> <value> -- set a named param on the live DSP graph */
+/* param <name> <value> -- set a named param on the live DSP graph, from any thread */
 static void joy_tilde_param(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
 {
-    (void)s;
     long t1 = argc == 2 ? atom_gettype(argv + 1) : A_NOTHING;
     int is_default = t1 == A_SYM && atom_getsym(argv + 1) == gensym("default");
     if (argc != 2 || atom_gettype(argv) != A_SYM ||
@@ -554,11 +607,11 @@ static void joy_tilde_param(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv
         return;
     }
     const char* name = atom_getsym(argv)->s_name;
-    dsp_graph* g = dsp_slot_get(&x->slot);
     if (is_default) {
         /* report the restored value so UI objects can follow, as resetparams does */
+        JOY_ON_MAIN(joy_tilde_param, s, argc, argv);
         double v;
-        if (!dsp_graph_reset_param(g, name, &v)) {
+        if (!dgm_reset_param(&x->dsp_host, &x->slot, 1, name, &v)) {
             object_error((t_object*)x, "param '%s' not found", name);
             return;
         }
@@ -568,13 +621,14 @@ static void joy_tilde_param(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv
         outlet_anything(x->info_outlet, gensym("param"), 2, av);
         return;
     }
-    if (!dsp_graph_set_param(g, name, atom_getfloat(argv + 1)))
+    if (!dgm_set_param(&x->dsp_host, &x->slot, 1, name, atom_getfloat(argv + 1)))
         object_error((t_object*)x, "param '%s' not found", name);
 }
 
 /* params -- post each param and send "param <name> <value>" out the info outlet */
 static void joy_tilde_params(t_joy_tilde* x)
 {
+    JOY_ON_MAIN(joy_tilde_params, NULL, 0, NULL);
     dsp_graph* g = dsp_slot_get(&x->slot);
     if (!g || g->param_count == 0) {
         object_post((t_object*)x, "no params");
@@ -592,6 +646,7 @@ static void joy_tilde_params(t_joy_tilde* x)
 
 static void joy_tilde_clear(t_joy_tilde* x)
 {
+    JOY_ON_MAIN(joy_tilde_clear, NULL, 0, NULL);
     if (x->ctx)
         joy_stack_clear(x->ctx);
     if (x->verbose)
@@ -601,17 +656,19 @@ static void joy_tilde_clear(t_joy_tilde* x)
 /* resetparams -- defaults back, then report them so UI objects can follow */
 static void joy_tilde_resetparams(t_joy_tilde* x)
 {
-    dsp_graph_reset_params(dsp_slot_get(&x->slot));
+    JOY_ON_MAIN(joy_tilde_resetparams, NULL, 0, NULL);
+    dgm_reset_param(&x->dsp_host, &x->slot, 1, NULL, NULL);
     joy_tilde_params(x);
 }
 
 static void joy_tilde_status(t_joy_tilde* x)
 {
+    JOY_ON_MAIN(joy_tilde_status, NULL, 0, NULL);
     int buf_idx = atomic_load(&x->active_buf);
     object_post((t_object*)x,
-        "joy~ status: sr=%.0f vs=%ld in=%ld out=%ld buf=%ld mode=%s perform=%s funcs=%d header_params=%d",
+        "joy~ status: sr=%.0f vs=%ld in=%ld out=%ld buf=%ld lang=%s mode=%s perform=%s funcs=%d header_params=%d",
         x->sample_rate, x->vector_size, x->num_inputs, x->num_outputs,
-        x->out_len[buf_idx],
+        x->out_len[buf_idx], x->lang->s_name,
         dsp_slot_get(&x->slot) ? "dsp-graph" : "buffer",
         atomic_load(&x->has_perform) ? "active" : "(none)",
         x->funcs.count, x->funcs.param_count);
@@ -630,21 +687,33 @@ static void joy_tilde_status(t_joy_tilde* x)
     outlet_anything(x->info_outlet, gensym("status"), 4, atoms);
 }
 
-/* ---------- function definition messages ---------- */
+/* ---------- DSP graph and perform ---------- */
 
 /* Compiles `text` as DSP and installs it; 0 with `err` set on failure. */
 static int joy_tilde_try_dsp(t_joy_tilde* x, const char* text, char* err)
 {
-    dsp_graph* new_graph = dsp_compile(text, x->sample_rate,
-                                       x->vector_size, &x->funcs,
-                                       err, DSP_ERR_BUF);
+    dsp_graph* new_graph = joy_tilde_compile(x, text, x->sample_rate, x->vector_size, err);
     if (!new_graph)
         return 0;
     joy_tilde_install(x, new_graph);
+    strncpy(x->graph_code, text, JOY_TILDE_CODE_BUF - 1);
+    x->graph_code[JOY_TILDE_CODE_BUF - 1] = '\0';
     atomic_store(&x->has_perform, 1);
     if (x->verbose)
-        object_post((t_object*)x, "perform -> DSP graph (%d nodes)",
-                    new_graph->node_count);
+        object_post((t_object*)x, "DSP graph (%d nodes)", new_graph->node_count);
+    return 1;
+}
+
+/* The graph word: compile a string that Joy built. */
+static int joy_tilde_graph_word(t_object* owner, const char* expr, char* err, size_t errlen)
+{
+    t_joy_tilde* x = (t_joy_tilde*)owner;
+    char dsp_err[DSP_ERR_BUF];
+    if (!joy_tilde_try_dsp(x, expr, dsp_err)) {
+        snprintf(err, errlen, "%s", dsp_err);
+        return 0;
+    }
+    x->graphed = 1;
     return 1;
 }
 
@@ -654,28 +723,23 @@ static void joy_tilde_save_perform(t_joy_tilde* x, const char* text)
     x->perform_code[JOY_TILDE_CODE_BUF - 1] = '\0';
 }
 
-/* DSP compile failed: Joy eval into the sample buffer. */
-static void joy_tilde_joy_fallback(t_joy_tilde* x, const char* text, const char* dsp_err)
-{
-    dsp_slot_replace(&x->slot, NULL);
-    if (x->verbose)
-        object_post((t_object*)x, "perform -> Joy fallback (DSP: %s)", dsp_err);
-    joy_tilde_eval_perform(x, text);
-}
-
-/* perform: DSP compile first, else Joy eval into the sample buffer. */
+/* perform: Joy or DSP by @lang. Each reports its own errors; neither falls back. */
 static void joy_tilde_perform_text(t_joy_tilde* x, const char* text)
 {
     joy_tilde_save_perform(x, text); /* for bang */
-    char dsp_err[DSP_ERR_BUF];
-    if (!joy_tilde_try_dsp(x, text, dsp_err))
-        joy_tilde_joy_fallback(x, text, dsp_err);
+    if (x->lang == gensym("dsp")) {
+        char dsp_err[DSP_ERR_BUF];
+        if (!joy_tilde_try_dsp(x, text, dsp_err))
+            object_error((t_object*)x, "perform: %s", dsp_err);
+    } else {
+        joy_tilde_eval_perform(x, text);
+    }
 }
 
-/* An editor block: def lines define DSP functions, the other lines run as perform. */
+/* An editor block, read as perform reads it. With @lang dsp, def lines define DSP functions. */
 static void joy_tilde_code(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
 {
-    (void)s;
+    JOY_ON_MAIN(joy_tilde_code, s, argc, argv);
     if (!x->ctx) {
         object_error((t_object*)x, "no interpreter context");
         return;
@@ -694,25 +758,19 @@ static void joy_tilde_code(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
         text = owned;
     }
 
-    char expr[JOY_TILDE_CODE_BUF], err[JOY_TILDE_ERR_BUF];
-    int n = dsp_code_split(&x->funcs, text, expr, JOY_TILDE_CODE_BUF, err, JOY_TILDE_ERR_BUF);
-    if (n < 0) {
-        object_error((t_object*)x, "code: %s", err);
+    if (x->lang != gensym("dsp")) {
+        /* Joy gets the raw block: '#' may be inside a string */
+        joy_tilde_perform_text(x, text);
     } else {
-        if (n > 0 && x->verbose)
-            object_post((t_object*)x, "defined %d function(s)", n);
-        char dsp_err[DSP_ERR_BUF];
-        if (!expr[0]) {
-            /* definitions only */
-        } else if (joy_tilde_try_dsp(x, expr, dsp_err)) {
-            joy_tilde_save_perform(x, expr);
-        } else if (n > 0) {
-            /* a block with def lines is DSP: no Joy fallback */
-            object_error((t_object*)x, "code: %s", dsp_err);
+        char expr[JOY_TILDE_CODE_BUF], err[JOY_TILDE_ERR_BUF];
+        int n = dsp_code_split(&x->funcs, text, expr, JOY_TILDE_CODE_BUF, err, JOY_TILDE_ERR_BUF);
+        if (n < 0) {
+            object_error((t_object*)x, "code: %s", err);
         } else {
-            /* Joy gets the raw block: '#' may be inside a string */
-            joy_tilde_save_perform(x, text);
-            joy_tilde_joy_fallback(x, text, dsp_err);
+            if (n > 0 && x->verbose)
+                object_post((t_object*)x, "defined %d function(s)", n);
+            if (expr[0])
+                joy_tilde_perform_text(x, expr);
         }
     }
     if (owned) sysmem_freeptr(owned);
@@ -720,7 +778,7 @@ static void joy_tilde_code(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
 
 static void joy_tilde_def(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
 {
-    (void)s;
+    JOY_ON_MAIN(joy_tilde_def, s, argc, argv);
 
     if (argc < 2) {
         object_error((t_object*)x, "def requires a name and body");
@@ -753,6 +811,7 @@ static void joy_tilde_def(t_joy_tilde* x, t_symbol* s, long argc, t_atom* argv)
 
 static void joy_tilde_undef(t_joy_tilde* x, t_symbol* s)
 {
+    JOY_ON_MAIN(joy_tilde_undef, s, 0, NULL);
     if (!dsp_func_undef(&x->funcs, s->s_name))
         object_error((t_object*)x, "undef: '%s' not found", s->s_name);
     else if (x->verbose)
@@ -761,6 +820,7 @@ static void joy_tilde_undef(t_joy_tilde* x, t_symbol* s)
 
 static void joy_tilde_cleardef(t_joy_tilde* x)
 {
+    JOY_ON_MAIN(joy_tilde_cleardef, NULL, 0, NULL);
     dsp_func_clear(&x->funcs);
     if (x->verbose)
         object_post((t_object*)x, "all functions cleared");
@@ -803,23 +863,23 @@ static void tilde_io_on_error(void* user_data, JoyResult result,
 
 static void joy_tilde_init_context(t_joy_tilde* x)
 {
-    x->io.user_data    = x;
-    x->io.read_char    = NULL;
-    x->io.write_char   = tilde_io_write_char;
-    x->io.write_string = tilde_io_write_string;
-    x->io.on_error     = tilde_io_on_error;
+    x->host.io.read_char    = NULL;
+    x->host.io.write_char   = tilde_io_write_char;
+    x->host.io.write_string = tilde_io_write_string;
+    x->host.io.on_error     = tilde_io_on_error;
 
     JoyConfig config;
     memset(&config, 0, sizeof(config));
     config.enable_autoput = 0;
     config.enable_echo    = 0;
-    config.io             = &x->io;
+    config.io             = &x->host.io;
 
     x->ctx = joy_create(&config);
     if (!x->ctx) {
         object_error((t_object*)x, "failed to create interpreter context");
         return;
     }
+    jm_add_words(x->ctx, &x->host); /* before the library defines anything */
 
     pEnv env = joy_get_env(x->ctx);
     env->config.undeferror = 1;
@@ -853,9 +913,16 @@ static t_max_err joy_tilde_stdlib_set(t_joy_tilde* x, void* attr, long argc, t_a
         return MAX_ERR_GENERIC;
     }
     x->stdlib = level;
+    joy_tilde_stdlib_load(x, level);
+    return MAX_ERR_NONE;
+}
+
+/* Load a library into the running context, on the main thread. */
+static void joy_tilde_stdlib_load(t_joy_tilde* x, t_symbol* level)
+{
+    JOY_ON_MAIN(joy_tilde_stdlib_load, level, 0, NULL);
     if (x->ctx && jm_load_stdlib(x->ctx, level) != JOY_OK)
         object_error((t_object*)x, "cannot load @stdlib %s", level->s_name);
-    return MAX_ERR_NONE;
 }
 
 /* ---------- core: evaluate perform code ---------- */
@@ -890,12 +957,16 @@ static void joy_tilde_eval_perform(t_joy_tilde* x, const char* code)
     buf[len + 2] = '\0';
 
     jm_patcher_dir((t_object*)x, x->patcher_dir);
+    x->graphed = 0;
     JoyResult result = joy_eval_keep(x->ctx, buf);
+    jm_flush(&x->host);
     if (result != JOY_OK) {
         object_error((t_object*)x, "evaluation failed: %s",
                      joy_result_string(result));
         return;
     }
+    if (x->graphed)  /* the graph word built the output */
+        return;
 
     /* determine which buffer to write (the inactive one) */
     int active = atomic_load(&x->active_buf);
@@ -908,6 +979,10 @@ static void joy_tilde_eval_perform(t_joy_tilde* x, const char* code)
             "no vector/list output on stack (got 0 samples)");
         return;
     }
+
+    /* buffer mode: the graph, if any, stops */
+    joy_tilde_install(x, NULL);
+    x->graph_code[0] = '\0';
 
     /* swap: audio thread will pick up the new buffer next block */
     atomic_store(&x->active_buf, back);
@@ -1016,60 +1091,14 @@ static long joy_tilde_read_stack_to_buffers(t_joy_tilde* x, int buf_idx)
 }
 
 /*
- * atom_gettext for Joy source. Max writes a whole float as "0.", which Joy
- * reads as 0 followed by its "." terminator, so such a float gets a "0".
- * Atoms are converted one at a time so symbols are never rewritten.
- * Free *text with sysmem_freeptr. *textsize is 0 when argc is 0.
+ * Atoms as Joy source (mat_text): floats keep every digit and a '.', so 1.0
+ * stays a float. Free *text with sysmem_freeptr. *textsize is 0 when argc is 0.
  */
 static t_max_err joy_tilde_gettext(long argc, t_atom* argv, long* textsize, char** text)
 {
-    *text = NULL;
-    *textsize = 0;
-    long cap = 64;
-    long len = 0;
-    char* out = (char*)sysmem_newptr(cap);
-    if (!out)
-        return MAX_ERR_OUT_OF_MEM;
-    out[0] = '\0';
-
-    for (long i = 0; i < argc; i++) {
-        long n = 0;
-        char* piece = NULL;
-        t_max_err err = atom_gettext(1, argv + i, &n, &piece,
-                                     OBEX_UTIL_ATOM_GETTEXT_SYM_NO_QUOTE | OBEX_UTIL_ATOM_GETTEXT_NOESCAPE);
-        if (err != MAX_ERR_NONE || !piece) {
-            if (piece)
-                sysmem_freeptr(piece);
-            sysmem_freeptr(out);
-            return err != MAX_ERR_NONE ? err : MAX_ERR_GENERIC;
-        }
-        long plen = (long)strlen(piece);
-        int pad = atom_gettype(argv + i) == A_FLOAT && plen > 0 && piece[plen - 1] == '.';
-        long need = len + 1 + plen + pad + 1;          /* separator, piece, pad, NUL */
-        if (need > cap) {
-            while (cap < need)
-                cap *= 2;
-            char* grown = (char*)sysmem_resizeptr(out, cap);
-            if (!grown) {
-                sysmem_freeptr(piece);
-                sysmem_freeptr(out);
-                return MAX_ERR_OUT_OF_MEM;
-            }
-            out = grown;
-        }
-        if (len)
-            out[len++] = ' ';
-        memcpy(out + len, piece, plen);
-        len += plen;
-        if (pad)
-            out[len++] = '0';
-        out[len] = '\0';
-        sysmem_freeptr(piece);
-    }
-
-    *text = out;
-    *textsize = len ? len + 1 : 0;
-    return MAX_ERR_NONE;
+    *text = mat_text(argc, argv);
+    *textsize = *text && **text ? (long)strlen(*text) + 1 : 0;
+    return *text ? MAX_ERR_NONE : MAX_ERR_OUT_OF_MEM;
 }
 
 /*
@@ -1097,148 +1126,22 @@ static long joy_tilde_read_list_to_buffer(pEnv env, Index list,
 
 /* ---------- buffer~ access ---------- */
 
-/* The buffer~ bound to name, or NULL after posting an error. Free *ref with object_free. */
-static t_buffer_obj* joy_tilde_find_buffer(t_joy_tilde* x, const char* msg, t_symbol* name,
-                                           t_buffer_ref** ref)
-{
-    *ref = buffer_ref_new((t_object*)x, name);
-    t_buffer_obj* b = *ref ? buffer_ref_getobject(*ref) : NULL;
-    if (!b) {
-        object_error((t_object*)x, "%s: no buffer~ named '%s'", msg, name->s_name);
-        if (*ref)
-            object_free(*ref);
-        *ref = NULL;
-    }
-    return b;
-}
-
-/*
- * getbuf <name> -- push each channel of a buffer~ as a list of floats,
- * channel 1 deepest, as buffer mode maps stack values to outlets.
- * Samples are copied out under the lock; the lists are built after it.
- */
+/* getbuf <name> -- as the getbuf word: push each channel as a list */
 static void joy_tilde_getbuf(t_joy_tilde* x, t_symbol* name)
 {
-    if (!x->ctx)
-        return;
-    t_buffer_ref* ref;
-    t_buffer_obj* b = joy_tilde_find_buffer(x, "getbuf", name, &ref);
-    if (!b)
-        return;
-
-    float* s = buffer_locksamples(b);
-    long frames = s ? (long)buffer_getframecount(b) : 0;
-    long nch = (long)buffer_getchannelcount(b);
-    if (frames > JOY_TILDE_MAX_BUF_LEN) {
-        buffer_unlocksamples(b);
-        object_free(ref);
-        object_error((t_object*)x, "getbuf: '%s' has %ld frames (max %ld)",
-                     name->s_name, frames, (long)JOY_TILDE_MAX_BUF_LEN);
-        return;
-    }
-    double* tmp = NULL;
-    if (frames > 0) {
-        tmp = (double*)sysmem_newptr(frames * nch * sizeof(double));
-        if (!tmp) {
-            buffer_unlocksamples(b);
-            object_free(ref);
-            object_error((t_object*)x, "getbuf: allocation failed");
-            return;
-        }
-        for (long ch = 0; ch < nch; ch++)
-            for (long f = 0; f < frames; f++)
-                tmp[ch * frames + f] = s[f * nch + ch];
-    }
-    if (s)
-        buffer_unlocksamples(b);
-    object_free(ref);
-
-    pEnv env = joy_get_env(x->ctx);
-    for (long ch = 0; ch < nch; ch++)
-        jm_push_list(env, tmp ? tmp + ch * frames : NULL, frames);
-    if (tmp)
-        sysmem_freeptr(tmp);
-    if (x->verbose)
-        object_post((t_object*)x, "getbuf %s: %ld ch x %ld frames", name->s_name, nch, frames);
+    JOY_ON_MAIN(joy_tilde_getbuf, name, 0, NULL);
+    char err[256];
+    if (x->ctx && !jm_getbuf((t_object*)x, joy_get_env(x->ctx), name, err, sizeof err))
+        object_error((t_object*)x, "getbuf: %s", err);
 }
 
-/*
- * putbuf <name> -- pop one list or vector per buffer~ channel (top of stack is
- * the last channel) and write them. The buffer~ is resized to their length.
- * Everything is checked before the stack or the buffer changes.
- */
+/* putbuf <name> -- as the putbuf word: pop one list per channel into the buffer~ */
 static void joy_tilde_putbuf(t_joy_tilde* x, t_symbol* name)
 {
-    if (!x->ctx)
-        return;
-    t_buffer_ref* ref;
-    t_buffer_obj* b = joy_tilde_find_buffer(x, "putbuf", name, &ref);
-    if (!b)
-        return;
-
-    pEnv env = joy_get_env(x->ctx);
-    long nch = (long)buffer_getchannelcount(b);
-    long len = -1;
-    Index st = env->stck;
-    for (long c = 0; c < nch; c++, st = nextnode1(st)) {
-        long n = st ? jm_numbers_len(env, st) : -1;
-        if (!st || n < 0 || (len >= 0 && n != len)) {
-            object_error((t_object*)x,
-                !st    ? "putbuf: '%s' has %ld channels, so needs %ld lists on the stack" :
-                n < 0  ? "putbuf: '%s' needs %ld lists or vectors of numbers (one per channel)" :
-                         "putbuf: '%s' needs %ld lists of equal length",
-                name->s_name, nch, nch);
-            object_free(ref);
-            return;
-        }
-        len = n;
-    }
-    if (len <= 0 || len > JOY_TILDE_MAX_BUF_LEN) {
-        object_error((t_object*)x, "putbuf: length %ld is outside 1..%ld", len,
-                     (long)JOY_TILDE_MAX_BUF_LEN);
-        object_free(ref);
-        return;
-    }
-
-    /* copy out first: no Joy allocation happens here, so the Index values hold */
-    double* tmp = (double*)sysmem_newptr(len * nch * sizeof(double));
-    if (!tmp) {
-        object_error((t_object*)x, "putbuf: allocation failed");
-        object_free(ref);
-        return;
-    }
-    st = env->stck;
-    for (long c = 0; c < nch; c++, st = nextnode1(st))
-        jm_numbers_read(env, st, tmp + (nch - 1 - c) * len, len);
-
-    if ((long)buffer_getframecount(b) != len) {
-        t_atom a;
-        atom_setlong(&a, len);
-        object_method_typed(b, gensym("sizeinsamps"), 1, &a, NULL);
-    }
-    float* s = buffer_locksamples(b);
-    long frames = s ? (long)buffer_getframecount(b) : 0;
-    if (!s || frames != len || (long)buffer_getchannelcount(b) != nch) {
-        if (s)
-            buffer_unlocksamples(b);
-        object_error((t_object*)x, "putbuf: could not resize '%s' to %ld frames",
-                     name->s_name, len);
-        sysmem_freeptr(tmp);
-        object_free(ref);
-        return;
-    }
-    for (long ch = 0; ch < nch; ch++)
-        for (long f = 0; f < len; f++)
-            s[f * nch + ch] = (float)tmp[ch * len + f];
-    buffer_unlocksamples(b);
-    buffer_setdirty(b);
-    sysmem_freeptr(tmp);
-    object_free(ref);
-
-    for (long c = 0; c < nch; c++)
-        env->stck = nextnode1(env->stck);
-    if (x->verbose)
-        object_post((t_object*)x, "putbuf %s: %ld ch x %ld frames", name->s_name, nch, len);
+    JOY_ON_MAIN(joy_tilde_putbuf, name, 0, NULL);
+    char err[256];
+    if (x->ctx && !jm_putbuf((t_object*)x, joy_get_env(x->ctx), name, err, sizeof err))
+        object_error((t_object*)x, "putbuf: %s", err);
 }
 
 /* ---------- file loading ---------- */
@@ -1286,5 +1189,31 @@ static void joy_tilde_load_file(t_joy_tilde* x, const char* filename)
 
 static void joy_tilde_load(t_joy_tilde* x, t_symbol* s)
 {
+    JOY_ON_MAIN(joy_tilde_load, s, 0, NULL);
     joy_tilde_load_file(x, s->s_name);
+}
+
+/* ---------- Max integration ---------- */
+
+static void joy_tilde_notify(t_joy_tilde* x, t_symbol* s, t_symbol* msg, void* sender, void* data)
+{
+    dgm_notify(&x->dsp_host, s, msg, sender, data);
+}
+
+/* Saves the DSP side only: Joy's own state is not saved (see joy_code @autorun) */
+static void joy_tilde_appendtodictionary(t_joy_tilde* x, t_dictionary* d)
+{
+    dsp_graph* g = dsp_slot_get(&x->slot);
+    if (x->embed)
+        dgm_save(d, &x->funcs, g ? x->graph_code : NULL, g);
+}
+
+static t_max_err joy_tilde_getvalueof(t_joy_tilde* x, long* ac, t_atom** av)
+{
+    return dgm_getvalueof(dsp_slot_get(&x->slot), ac, av);
+}
+
+static t_max_err joy_tilde_setvalueof(t_joy_tilde* x, long ac, t_atom* av)
+{
+    return dgm_setvalueof(&x->dsp_host, &x->slot, 1, ac, av);
 }

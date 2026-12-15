@@ -20,6 +20,6 @@ add_library(
     ${PROJECT_SRC}
 )
 
-target_link_libraries(${PROJECT_NAME} PRIVATE joycore)
+target_link_libraries(${PROJECT_NAME} PRIVATE joycore dsp)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../max-sdk-base/script/max-posttarget.cmake)

@@ -159,7 +159,7 @@ int Compare(pEnv env, Index first, Index second)
             name2 = vec_at(env->symtab, nodevalue(second).ent).name;
             goto cmpstr;
         case ANON_FUNCT_:
-            name2 = nickname(operindex(env, nodevalue(second).proc));
+            name2 = procname(env, nodevalue(second).proc, 1);
             goto cmpstr;
         case STRING_:
         case BIGNUM_:
@@ -168,13 +168,13 @@ int Compare(pEnv env, Index first, Index second)
         }
         break;
     case ANON_FUNCT_:
-        name1 = nickname(operindex(env, nodevalue(first).proc));
+        name1 = procname(env, nodevalue(first).proc, 1);
         switch (type2) {
         case USR_:
             name2 = vec_at(env->symtab, nodevalue(second).ent).name;
             goto cmpstr;
         case ANON_FUNCT_:
-            name2 = nickname(operindex(env, nodevalue(second).proc));
+            name2 = procname(env, nodevalue(second).proc, 1);
             goto cmpstr;
         case STRING_:
         case BIGNUM_:
@@ -249,7 +249,7 @@ int Compare(pEnv env, Index first, Index second)
             name2 = vec_at(env->symtab, nodevalue(second).ent).name;
             goto cmpstr;
         case ANON_FUNCT_:
-            name2 = nickname(operindex(env, nodevalue(second).proc));
+            name2 = procname(env, nodevalue(second).proc, 1);
             goto cmpstr;
         case STRING_:
         case BIGNUM_:

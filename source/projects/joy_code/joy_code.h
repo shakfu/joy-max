@@ -98,6 +98,7 @@ struct t_joy_code {
 	long tabwidth;
 	long linenumbers, titlebar, matchbrackets, wrap, blink, completion, statusbar, autoclose, autoload;
 	long readonly, autowrite;
+	long autorun; /* send the document once the patcher has loaded */
 	long blinkduration;
 	double scrollspeed;
 	t_symbol *file;

@@ -660,6 +660,30 @@ TEST(deep_recursion)
     joy_destroy(ctx);
 }
 
+static void host_answer(pEnv env) { NULLARY(INTEGER_NEWNODE, 42); }
+
+/* A host builtin runs, prints by name, and cannot take a used name */
+TEST(host_builtin)
+{
+    JoyContext* ctx = capture_create();
+    ASSERT(ctx != NULL);
+
+    ASSERT_EQ(joy_add_builtin(ctx, "answer", host_answer), 1);
+    ASSERT_EQ(joy_add_builtin(ctx, "answer2", host_answer), 0);
+    ASSERT_EQ(joy_add_builtin(ctx, "dup", host_answer), 0);
+    ASSERT_EQ(joy_eval_string(ctx, "answer 1 + put ."), JOY_OK);
+    ASSERT_STR_EQ(output_buffer, "43");
+    output_buffer[0] = '\0';
+    output_pos = 0;
+    ASSERT_EQ(joy_eval_string(ctx, "[answer dup] put ."), JOY_OK);
+    ASSERT_STR_EQ(output_buffer, "[answer dup]");
+    ASSERT_EQ(joy_eval_string(ctx, "DEFINE twice == answer answer + ."), JOY_OK);
+    ASSERT_EQ(joy_eval_string(ctx, "twice ."), JOY_OK);
+    ASSERT_EQ(joy_stack_depth(ctx), 1);
+
+    joy_destroy(ctx);
+}
+
 int main(void)
 {
     printf("Joy API Tests\n");
@@ -679,6 +703,7 @@ int main(void)
     RUN_TEST(result_codes);
     RUN_TEST(time_limit);
     RUN_TEST(deep_recursion);
+    RUN_TEST(host_builtin);
     RUN_TEST(autoput);
     RUN_TEST(echo);
     RUN_TEST(memory_stats);

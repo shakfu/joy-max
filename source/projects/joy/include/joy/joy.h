@@ -202,6 +202,15 @@ int joy_get_echo(JoyContext* ctx);
 void joy_set_time_limit(JoyContext* ctx, long ms);
 
 /*
+ * Add a builtin implemented by the host. proc works on the stack as the
+ * builtins in src/builtin do, through the internal headers. Add builtins
+ * before any definition. Returns 0 if name is already defined, or proc is
+ * already a builtin.
+ */
+struct Env;
+int joy_add_builtin(JoyContext* ctx, const char* name, void (*proc)(struct Env*));
+
+/*
  * Get number of nodes currently in use. Falls after a collection.
  */
 size_t joy_memory_used(JoyContext* ctx);

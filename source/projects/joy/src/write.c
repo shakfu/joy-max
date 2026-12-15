@@ -49,7 +49,7 @@ void writefactor(pEnv env, Index n, FILE* fp)
         break;
 
     case ANON_FUNCT_:
-        joy_fputs(env, opername(operindex(env, nodevalue(n).proc)), fp);
+        joy_fputs(env, procname(env, nodevalue(n).proc, 0), fp);
         break;
 
     case BOOLEAN_:

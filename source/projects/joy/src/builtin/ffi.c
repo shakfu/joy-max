@@ -70,7 +70,7 @@ static const FfiType* parse_type(pEnv env, Index node)
     if (nodetype(node) == USR_)
         name = vec_at(env->symtab, nodevalue(node).ent).name;
     else if (nodetype(node) == ANON_FUNCT_)
-        name = opername(operindex(env, nodevalue(node).proc));
+        name = procname(env, nodevalue(node).proc, 0);
     else
         return NULL;
     for (size_t i = 0; i < sizeof(ffi_types) / sizeof(ffi_types[0]); i++)

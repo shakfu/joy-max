@@ -4,6 +4,24 @@
 
 ### Added
 
+- **Joy words that act on Max** (`joy`, `joy~`): `out`, `send`, `post`, `getbuf`, `putbuf`, and `graph` in `joy~`. A list led by a word or string is a message with that selector, so `[code "440 sinosc 0.3 *"] "synth" send` compiles a graph in a `dsp_graph~` behind `[r synth]`. `out` and `send` queue their messages until the evaluation ends: sent at once, a message that came back into the same object would run Joy inside a builtin, where a collection can move the caller's nodes. The words use Joy's new `joy_add_builtin` (upstream). Stack output now uses the same conversion, so a list led by a word goes out as a message, not as a list starting with a symbol, and an empty list outputs nothing.
+
+- **`fill`** (`joy`, `joy~`): `[param freq $f] fill` gives `[param freq 220]`. Host words copy a quotation's words as names. `fill` puts in the values of the words marked `$`. It is explicit, not done by every host word, so a quotation means the same inside Joy and at the Max boundary. `$` matches Joy's `${expr}` string interpolation. `$` before a digit is left to Max, whose message boxes replace `$1` to `$9` when each is a whole atom: `[ $1 ]`, not `[$1]`. Written in Joy, so the interpreter keeps every list safe from the collector while the `$` words run. A failed `graph` now shows the text it compiled.
+
+- **Quoted names** (`joy`, `joy~`): `send`, `getbuf` and `putbuf` take `[name]` as well as `"name"`, and `graph` takes a quotation, `[220 sinosc 0.1 *]`. A Max message box strips double quotes, so a string there had to be typed `\"wt\"`. A quotation is Joy's usual way to pass a word unevaluated.
+
+- **`buffer~` nodes** (`dsp_graph~`, `joy~`): `<index> peek <name>`, `<phase> wave <name>`, `<trig> <rate> play <name>`. libdsp stays free of Max: the external passes a `dsp_table_host` of callbacks to the new `dsp_compile_ex`. Each node locks the buffer and reads its size every block, so a resize while playing is safe; a missing buffer gives silence.
+
+- **mc voices** (`dsp_graph~ @chans N`): one graph per voice, each outlet an N-channel mc signal. New tokens `voice` and `voices`. Noise seeds now mix in the voice; voice 0 keeps the old seeds, so existing graphs are unchanged. One graph per voice over one N-wide graph: libdsp needs no change to its single-output nodes.
+
+- **Saved state** (`dsp_graph~`, `joy~`, `@embed 1`; off by default, so a patch that sets its graph from a `loadbang` is not compiled twice): the definitions, the expression and runtime-set param values are saved with the patcher (`appendtodictionary`) and compiled when it opens. `joy~` saves only its DSP side. The text is the editor-block form from the new `dsp_func_table_text`, so a restore goes through `dsp_code_split`. Read back from `gensym("#D")` during `new`; untested in Max at the time of writing.
+
+- **`pattr`** (`dsp_graph~`, `joy~`): `getvalueof`/`setvalueof` with the value `name value ...` over all params.
+
+- **`joy_code`**: `bang` sends the document; `@autorun 1` sends it once the patcher has loaded. This restores `[joy]` definitions on reopen without saving Joy's heap.
+
+- **Packaging**: `package-info.json`, reference pages in `docs/refpages/joy-max/`, and `make dist` (universal build, signed, zipped with the Joy library at the path `@stdlib` expects) and `make notarize`.
+
 - **`@timeout`** (`joy`, `joy~`): an evaluation that runs longer than this many ms (default 1000, `0` for none) stops with "time limit exceeded". Before, an endless loop hung Max, since Joy runs on the thread that would have to deliver a stop message. The limit comes from Joy's new `joy_set_time_limit`, added upstream for this. `joy_eval_keep` now starts it, and also sets the GC stack bottom, as Joy's own evals do. Without that bottom, the collector for Joy's strings never ran (`gc.c` skips a collection with no stack bound), so they leaked.
 
 - **Unbounded recursion is an error, "recursion too deep"; it crashed Max.** The bound comes from upstream Joy's new stack check. `joy_eval_keep` arms it per call, because the thread, and with it the stack, differs between the main and scheduler threads.
@@ -111,6 +129,12 @@
 
 ### Fixed
 
+- **Floats in messages kept 6 significant digits** (`dsp_graph~`, `joy~`, `joy`). A message was turned into code text with Max's `atom_gettext`, so `0.123456789` compiled as `0.123457`. `patchers/tests/max_boundary.maxpat` measured it. Floats now go through libdsp's new `dsp_format_number`: the shortest text that reads back as the same double, always with a `.` or exponent. That also keeps a whole float such as `1.0` a float in `[joy]`, which read `1.` as the integer 1 and a statement end.
+
+- **Joy ran on whichever thread sent the message** (`joy`, `joy~`). With Overdrive on, a `metro` ran Joy on the scheduler thread: a long evaluation stalled all timing for up to `@timeout`, and a UI message could enter the same interpreter at once. Joy's GC stack bottom is process-global, so two instances on two threads also raced. Every message that runs Joy or swaps a graph is now deferred to the main thread, in all three DSP and Joy objects. `param` still applies at once: a per-object critical section orders it against graph swaps, which free the old graph.
+
+- `def param x 1e999` was accepted, but its default printed as `inf`, which does not load back. A non-finite default is now an error.
+
 - **A Joy string could not be sent from a message box** (`joy`, `joy~`). Max drops plain quotes, so a string needs `\"demo.joy\"`. `atom_gettext` then escaped that quote again, so Joy received `\"demo.joy\"` and no string. The text is now built with `OBEX_UTIL_ATOM_GETTEXT_NOESCAPE`.
 
 - Joy error messages lose their trailing newline in the Max console and on the error outlet; the outlet symbol carried it.
@@ -138,6 +162,8 @@
 - **Duplicate `fbwrite`**: two writers on one bus silently kept the last. This is now a compile error.
 
 ### Changed (breaking)
+
+- **`joy~` no longer falls back from DSP to Joy.** `perform` and `code` read their text by the new `@lang` (`joy`, the default, or `dsp`). Before, a DSP compile error silently ran the text as Joy, which reported a different, misleading error. `perform 440 sinosc 0.3 *` now needs `@lang dsp`, or the `dsp` message, or `"440 sinosc 0.3 *" graph` in Joy.
 
 - **`let` is scoped to the function body.** A binding made inside a `def` used to leak to the caller and replace a same-named caller binding. It now ends with the body. Code that used a `def` to export a binding no longer compiles:
 
@@ -183,6 +209,10 @@
 
 ### Tests
 
+- libdsp 172 -> 182: `peek`/`wave`/`play` against a fake table host (interpolation, wrap, triggers, table sample rate, missing and resized tables, balanced acquire/release on every error path), `voice`/`voices`, per-voice noise, `dsp_func_table_text` round trip. `test_joy_lists` covers `jm_flatten`. Upstream Joy's `test_api` covers `joy_add_builtin`.
+
+- `patchers/tests/`: `words` (each word, re-entry, Overdrive stress), `dsp_max` (buffers, mc, `pattr`, save and reopen), `joy_tilde_lang` (`@lang`, `graph`, and a `poly~` voice restored from saved state, `poly_voice`).
+
 - `patchers/tests/*.maxpat`: manual checks of `[joy]` in Max, one per feature (`time_limit`, `recursion`, `stdlib`, `files`, `messages`), each row with its expected result. They cover what `make test` cannot: Max threads, Max's file search, the console and the outlets.
 
 - `joy_code_tests` (112) joins `make test`: both grammars' highlighting, evaluation spans, indentation, vocabulary, and the editor core carried over from `py_code`. libdsp gains 5 tests (167 -> 172) for `dsp_code_split` and `dsp_builtin_name`; the latter compiles every builtin with its declared input count. `test_joy_lists` covers `joy_eval_keep`, including that nothing leaks into the next eval and that a definition survives 1000 uses across collections.
@@ -190,6 +220,8 @@
 - 54 new tests (113 -> 167), plus `test_joy_lists` (list round trip, `map` on a pushed list, two 1M-sample lists across collections, accepted value types): graph slot hand-off and swap stress (run clean under ASan and TSan), params, header params (lookup, validation, re-declaration, loading), param reset, units, scoping, lexical lookup and shadowing, every new node, noise colour ordering, SVF at Q <= 0, prelude `scale`/`smoothstep`/`pluck`, `example_files_compile`, which loads the shipped `prelude.dsp` and `drums.dsp` together and compiles every definition, Euclidean onset positions and rotation, and drum voice level and decay.
 
 ### Docs
+
+- `patchers/joy-max-demo.maxpat`: one patch per new feature group: Joy writing `dsp_graph~` code from a harmonic list, a Joy sequencer driving params, `pattr` presets, Joy-filled wavetables played by `wave` and `play`, six mc voices, and `joy~` with `graph` and buffer mode.
 
 - `help/dsp_graph~.new.maxhelp` and `help/joy~.new.maxhelp`: copies of the help patches with an added column covering the new tokens, params and the `params` message. The `joy~` copy also updates the token list in `[p reference]`. Both copies have a "Header params" group (`def param`, a `def` that reads it, `undef`) and the `param freq default` and `resetparams` messages. The originals are unchanged. `README.md` documents header params and both reset messages.
 

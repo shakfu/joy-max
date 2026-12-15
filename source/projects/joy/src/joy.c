@@ -479,6 +479,14 @@ void joy_set_time_limit(JoyContext* ctx, long ms)
 }
 
 /*
+ * Add a builtin implemented by the host.
+ */
+int joy_add_builtin(JoyContext* ctx, const char* name, void (*proc)(struct Env*))
+{
+    return ctx ? addbuiltin(&ctx->env, name, proc) : 0;
+}
+
+/*
  * Get number of nodes currently in use, as __memoryindex reports.
  */
 size_t joy_memory_used(JoyContext* ctx)

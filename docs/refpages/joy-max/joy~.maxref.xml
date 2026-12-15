@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<?xml-stylesheet href="./_c74_ref.xsl" type="text/xsl"?>
+<c74object name="joy~" module="msp" category="joy-max">
+	<digest>Joy interpreter that builds DSP graphs or looped buffers</digest>
+	<description>
+		Messages run as Joy on a persistent stack. perform runs code by @lang: Joy code either compiles a DSP graph with the graph word, or leaves lists on the stack that loop as a buffer, one per outlet. With @lang dsp, perform compiles an RPN expression as dsp_graph~ does. The two never fall back to each other.
+	</description>
+	<metadatalist>
+		<metadata name="author">Shakeeb Alireza</metadata>
+		<metadata name="tag">joy-max</metadata>
+		<metadata name="tag">MSP</metadata>
+	</metadatalist>
+	<objarglist>
+		<objarg name="inputs" optional="1" type="int"><digest>Signal inlets, 1 to 8</digest></objarg>
+		<objarg name="outputs" optional="1" type="int"><digest>Signal outlets, 1 to 8</digest></objarg>
+		<objarg name="file" optional="1" type="symbol"><digest>A .dsp file of def lines to load</digest></objarg>
+	</objarglist>
+	<inletlist>
+		<inlet id="0" type="signal/message"><digest>Input 1, and every message</digest></inlet>
+	</inletlist>
+	<outletlist>
+		<outlet id="0" type="signal"><digest>Output 1</digest></outlet>
+		<outlet id="1" type="message"><digest>Info, and messages sent by the out word</digest></outlet>
+	</outletlist>
+	<methodlist>
+		<method name="anything"><arglist><arg name="joy" type="list" /></arglist><digest>Run Joy; results stay on the stack</digest></method>
+		<method name="perform">
+			<arglist><arg name="code" type="list" /></arglist>
+			<digest>Produce the output from code, read by @lang</digest>
+			<description>@lang joy: the stack is cleared and the code runs. If it calls graph, that graph plays. Otherwise the values left on the stack play as looped buffers: the deepest goes to the left outlet. @lang dsp: the code compiles as a DSP expression.</description>
+		</method>
+		<method name="code"><arglist><arg name="block" type="symbol" /></arglist><digest>Run an editor block, read as perform reads it (with @lang dsp, def lines define)</digest></method>
+		<method name="bang"><digest>Run the last perform code again (@lang joy)</digest></method>
+		<method name="dsp"><arglist><arg name="expression" type="list" /></arglist><digest>Compile a DSP expression whatever @lang is</digest></method>
+		<method name="getbuf"><arglist><arg name="name" type="symbol" /></arglist><digest>Push each channel of buffer~ name as a list, channel 1 deepest</digest></method>
+		<method name="putbuf"><arglist><arg name="name" type="symbol" /></arglist><digest>Pop one list per channel into buffer~ name, resizing it</digest></method>
+		<method name="param"><arglist><arg name="name" type="symbol" /><arg name="value" type="float" /></arglist><digest>Set a named param of the DSP graph without recompiling</digest></method>
+		<method name="params"><digest>Report every param on the info outlet</digest></method>
+		<method name="resetparams"><digest>Restore every param to its default</digest></method>
+		<method name="def"><arglist><arg name="name" type="symbol" /><arg name="body" type="list" /></arglist><digest>Define a DSP function</digest></method>
+		<method name="undef"><arglist><arg name="name" type="symbol" /></arglist><digest>Remove a DSP function or header param</digest></method>
+		<method name="cleardef"><digest>Remove every DSP function and header param</digest></method>
+		<method name="load"><arglist><arg name="file" type="symbol" /></arglist><digest>Load DSP def lines from a .dsp file</digest></method>
+		<method name="clear"><digest>Empty the Joy stack</digest></method>
+		<method name="stop"><digest>Output silence</digest></method>
+		<method name="status"><digest>Post the state</digest></method>
+	</methodlist>
+	<attributelist>
+		<attribute name="lang" get="1" set="1" type="symbol" size="1"><digest>How perform and code read text: joy (default) or dsp</digest></attribute>
+		<attribute name="embed" get="1" set="1" type="int" size="1"><digest>Save the DSP definitions, graph expression and set params with the patcher (default 0). Joy state is not saved: use joy_code @autorun.</digest></attribute>
+		<attribute name="timeout" get="1" set="1" type="int" size="1"><digest>Milliseconds one evaluation may run (default 1000, 0 for none)</digest></attribute>
+		<attribute name="stdlib" get="1" set="1" type="symbol" size="1"><digest>Joy library to load: none, ini or basic</digest></attribute>
+		<attribute name="verbose" get="1" set="1" type="int" size="1"><digest>Post evaluations to the console</digest></attribute>
+	</attributelist>
+	<misc name="Joy words">
+		<entry name="out, send, post"><description>X out sends X out the info outlet; X "name" send sends it to receive name; X post prints it. A list starting with a word or string is a message with that selector: [param freq 220] "synth" send. Messages go out after the evaluation ends, in order.</description></entry>
+		<entry name="getbuf, putbuf"><description>"name" getbuf and L1 .. Ln "name" putbuf, as the messages, usable inside Joy definitions.</description></entry>
+		<entry name="graph"><description>"expr" graph or [expr] graph compiles a string or a quotation as this object's DSP graph, so Joy can generate DSP code. A quotation needs no escaped quotes in a message box. [$osc 0.1 *] fill graph puts the value of the word osc in place of $osc.</description></entry>
+	</misc>
+	<seealsolist>
+		<seealso name="joy" />
+		<seealso name="dsp_graph~" />
+		<seealso name="joy_code" />
+	</seealsolist>
+</c74object>

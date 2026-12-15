@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<?xml-stylesheet href="./_c74_ref.xsl" type="text/xsl"?>
+<c74object name="joy_code" module="max" category="joy-max">
+	<digest>Code editor for joy, joy~ and dsp_graph~</digest>
+	<description>
+		An in-patch editor with syntax highlighting, completion and stack signatures. Shift-Return sends the line, Cmd-Return the statement or definition, Cmd-Shift-Return the document, each as code text. The text is saved with the patcher.
+	</description>
+	<metadatalist>
+		<metadata name="author">Shakeeb Alireza</metadata>
+		<metadata name="tag">joy-max</metadata>
+	</metadatalist>
+	<inletlist>
+		<inlet id="0" type="message"><digest>bang and attribute messages</digest></inlet>
+	</inletlist>
+	<outletlist>
+		<outlet id="0" type="message"><digest>code text</digest></outlet>
+	</outletlist>
+	<methodlist>
+		<method name="bang"><digest>Send the whole document as code</digest></method>
+		<method name="themes"><digest>Post the theme names</digest></method>
+	</methodlist>
+	<attributelist>
+		<attribute name="dialect" get="1" set="1" type="symbol" size="1"><digest>joy or dsp: the grammar and completion</digest></attribute>
+		<attribute name="autorun" get="1" set="1" type="int" size="1"><digest>Send the document once the patcher has loaded, so definitions are back after a reopen (default 0)</digest></attribute>
+		<attribute name="file" get="1" set="1" type="symbol" size="1"><digest>The file to edit</digest></attribute>
+		<attribute name="autoload" get="1" set="1" type="int" size="1"><digest>Read @file when the patcher opens and has no saved text</digest></attribute>
+		<attribute name="autowrite" get="1" set="1" type="int" size="1"><digest>Write @file after each edit</digest></attribute>
+		<attribute name="snippets" get="1" set="1" type="symbol" size="1"><digest>A snippets file</digest></attribute>
+		<attribute name="theme" get="1" set="1" type="symbol" size="1"><digest>Color theme</digest></attribute>
+		<attribute name="fontsize" get="1" set="1" type="float" size="1"><digest>Font size</digest></attribute>
+		<attribute name="readonly" get="1" set="1" type="int" size="1"><digest>Refuse edits</digest></attribute>
+	</attributelist>
+	<seealsolist>
+		<seealso name="joy" />
+		<seealso name="joy~" />
+		<seealso name="dsp_graph~" />
+	</seealsolist>
+</c74object>

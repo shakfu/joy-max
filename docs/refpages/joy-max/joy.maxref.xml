@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<?xml-stylesheet href="./_c74_ref.xsl" type="text/xsl"?>
+<c74object name="joy" module="max" category="joy-max">
+	<digest>Joy language interpreter</digest>
+	<description>
+		Each message runs as Joy, a concatenative language. Results stay on the stack between messages, and the top goes out the left outlet. Words send messages into the patch, so Joy can drive other objects, including generating code for dsp_graph~.
+	</description>
+	<metadatalist>
+		<metadata name="author">Shakeeb Alireza</metadata>
+		<metadata name="tag">joy-max</metadata>
+	</metadatalist>
+	<inletlist>
+		<inlet id="0" type="message"><digest>Joy code</digest></inlet>
+	</inletlist>
+	<outletlist>
+		<outlet id="0" type="message"><digest>Top of the stack, and messages sent by out</digest></outlet>
+		<outlet id="1" type="message"><digest>error and depth messages</digest></outlet>
+	</outletlist>
+	<methodlist>
+		<method name="anything"><arglist><arg name="joy" type="list" /></arglist><digest>Run Joy and output the top of the stack</digest></method>
+		<method name="code"><arglist><arg name="block" type="symbol" /></arglist><digest>Run an editor block, newlines and comments intact</digest></method>
+		<method name="bang"><digest>Run the last code again</digest></method>
+		<method name="load"><arglist><arg name="file" type="symbol" /></arglist><digest>Run a Joy file found by Max's search path</digest></method>
+		<method name="stack"><digest>Output the whole stack, bottom first, then depth on the right outlet</digest></method>
+		<method name="clear"><digest>Empty the stack</digest></method>
+		<method name="reset"><digest>Start a new interpreter: definitions and stack are lost</digest></method>
+	</methodlist>
+	<attributelist>
+		<attribute name="timeout" get="1" set="1" type="int" size="1"><digest>Milliseconds one evaluation may run (default 1000, 0 for none)</digest></attribute>
+		<attribute name="stdlib" get="1" set="1" type="symbol" size="1"><digest>Joy library to load: none, ini or basic</digest></attribute>
+		<attribute name="verbose" get="1" set="1" type="int" size="1"><digest>Post evaluations to the console</digest></attribute>
+	</attributelist>
+	<misc name="Joy words">
+		<entry name="out, send, post"><description>X out sends X out the left outlet; X "name" send sends it to receive name; X post prints it. A list starting with a word or string is a message with that selector: [code "440 sinosc 0.3 *"] "synth" send compiles a graph in a dsp_graph~ fed by receive synth. Messages go out after the evaluation ends, in order.</description></entry>
+		<entry name="getbuf, putbuf"><description>"name" getbuf pushes each channel of a buffer~ as a list of floats; L1 .. Ln "name" putbuf writes one list per channel, resizing the buffer~.</description></entry>
+		<entry name="fill"><description>L fill replaces each $name in L with the values name leaves: [param freq $f] fill gives [param freq 220] when f is 220. Host words otherwise send a quotation's words as names. $1 to $9 are left for Max to replace; Max replaces them only as whole atoms, so write [ $1 ] with spaces.</description></entry>
+		<entry name="Names"><description>A name is a string or a quoted word: "wt" or [wt]. A message box strips double quotes, so there a string must be typed \"wt\"; [wt] needs no escape.</description></entry>
+	</misc>
+	<misc name="Threads">
+		<entry name="main thread"><description>Joy always runs on the main thread. A message from the scheduler thread (Overdrive) is queued there, so a long evaluation cannot delay timing.</description></entry>
+	</misc>
+	<seealsolist>
+		<seealso name="joy~" />
+		<seealso name="joy_code" />
+		<seealso name="js" />
+	</seealsolist>
+</c74object>

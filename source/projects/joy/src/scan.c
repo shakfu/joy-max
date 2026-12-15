@@ -596,7 +596,9 @@ start:
         vec_push(env->string, ch);
         sign = ch; /* possible sign */
         ch = getch(env);
-        type = isdigit(sign) || (sign == '-' && isdigit(ch)); /* numeric */
+        /* numeric, unless a $ came first: strtoll would reject "$1" and the
+         * pushback would rescan it forever */
+        type = vec_size(env->string) == 1 && (isdigit(sign) || (sign == '-' && isdigit(ch)));
         while (ch > ' ' && !strchr(exclude, ch)) {
             vec_push(env->string, ch);
             ch = getch(env);

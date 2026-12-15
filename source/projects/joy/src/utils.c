@@ -156,7 +156,7 @@ void printnode(pEnv env, Index p)
     if ((op = nodetype(p)) == USR_)
         str = vec_at(env->symtab, nodevalue(p).ent).name;
     else if (op == ANON_FUNCT_)
-        str = nickname(operindex(env, nodevalue(p).proc));
+        str = procname(env, nodevalue(p).proc, 1);
     else
         str = opername(op);
     joy_printf(env, "%d: %s %" PRId64 " %d\n", p, str, nodevalue(p).num, nextnode1(p));

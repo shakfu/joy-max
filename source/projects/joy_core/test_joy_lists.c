@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 
 #include "joy/joy.h"
@@ -267,6 +268,126 @@ static void test_include_search(void)
     remove(path);
 }
 
+static void test_flatten(void)
+{
+    JoyContext* ctx = new_ctx();
+    pEnv env = joy_get_env(ctx);
+    jm_value v[8];
+
+    CHECK(joy_eval_keep(ctx, "[param \"freq\" 220 [0.5 'A true]] .") == JOY_OK);
+    CHECK(jm_flatten(env, env->stck, v, 8) == 6);
+    CHECK(v[0].type == 's' && strcmp(v[0].v.s, "param") == 0);
+    CHECK(v[1].type == 's' && strcmp(v[1].v.s, "freq") == 0);
+    CHECK(v[2].type == 'i' && v[2].v.i == 220);
+    CHECK(v[3].type == 'f' && v[3].v.f == 0.5);
+    CHECK(v[4].type == 'i' && v[4].v.i == 'A');
+    CHECK(v[5].type == 'i' && v[5].v.i == 1);
+
+    /* a builtin in a quotation flattens to its name */
+    CHECK(joy_eval_keep(ctx, "[dup +] .") == JOY_OK);
+    CHECK(jm_flatten(env, env->stck, v, 8) == 2);
+    CHECK(strcmp(v[0].v.s, "dup") == 0 && strcmp(v[1].v.s, "+") == 0);
+
+    /* the count past n is still reported; nothing past n is written */
+    CHECK(joy_eval_keep(ctx, "[1 2 3 4 5] .") == JOY_OK);
+    CHECK(jm_flatten(env, env->stck, v, 2) == 5);
+    CHECK(jm_flatten(env, env->stck, NULL, 0) == 5);
+    CHECK(v[1].v.i == 2);
+
+    CHECK(joy_eval_keep(ctx, "[] .") == JOY_OK);
+    CHECK(jm_flatten(env, env->stck, v, 8) == 0);
+    CHECK(joy_eval_keep(ctx, "stdin .") == JOY_OK);
+    CHECK(jm_flatten(env, env->stck, v, 8) == -1);
+    joy_destroy(ctx);
+}
+
+static void test_list_text(void)
+{
+    JoyContext* ctx = new_ctx();
+    pEnv env = joy_get_env(ctx);
+    char* t;
+
+    CHECK(joy_eval_keep(ctx, "[220 sinosc 0.5 * [wave wt] \"param\" -3] .") == JOY_OK);
+    t = jm_list_text(env, env->stck);
+    CHECK(t && strcmp(t, "220 sinosc 0.5 * wave wt param -3") == 0);
+    free(t);
+
+    /* floats round-trip exactly */
+    CHECK(joy_eval_keep(ctx, "[0.1] .") == JOY_OK);
+    t = jm_list_text(env, env->stck);
+    CHECK(t && strtod(t, NULL) == 0.1);
+    free(t);
+
+    CHECK(joy_eval_keep(ctx, "[] .") == JOY_OK);
+    t = jm_list_text(env, env->stck);
+    CHECK(t && t[0] == 0);
+    free(t);
+
+    CHECK(joy_eval_keep(ctx, "stdin .") == JOY_OK);
+    CHECK(jm_list_text(env, env->stck) == NULL);
+    joy_destroy(ctx);
+}
+
+static char fill_err[256];
+
+static void capture_error(void* u, JoyResult r, const char* msg, const char* file, int line, int col)
+{
+    (void)u; (void)r; (void)file; (void)line; (void)col;
+    snprintf(fill_err, sizeof fill_err, "%s", msg);
+}
+
+/* the top of the stack equals the Joy value text, by Joy's equal */
+static int top_equals(JoyContext* ctx, const char* text)
+{
+    char src[256];
+    snprintf(src, sizeof src, "%s equal .", text);
+    pEnv env = joy_get_env(ctx);
+    return joy_eval_keep(ctx, src) == JOY_OK && env->stck
+        && nodetype(env->stck) == BOOLEAN_ && nodevalue(env->stck).num;
+}
+
+static void test_fill(void)
+{
+    JoyIO io = {0};
+    io.on_error = capture_error;
+    JoyConfig config = {0};
+    config.io = &io;
+    JoyContext* ctx = joy_create(&config);
+    CHECK(jm_add_fill(ctx));
+    CHECK(joy_eval_keep(ctx,
+        "DEFINE f == 220 ; pair == 1 2 ; osc == [220 sinosc] ; g == f 2 * ; none == .") == JOY_OK);
+
+    CHECK(joy_eval_keep(ctx, "[param freq $f] fill .") == JOY_OK);
+    CHECK(top_equals(ctx, "[param freq 220]"));
+    /* every value left is inserted, bottom first */
+    CHECK(joy_eval_keep(ctx, "[a $pair b] fill .") == JOY_OK);
+    CHECK(top_equals(ctx, "[a 1 2 b]"));
+    /* a list is one value; nested lists are filled */
+    CHECK(joy_eval_keep(ctx, "[$osc 0.1 * [y [$g]]] fill .") == JOY_OK);
+    CHECK(top_equals(ctx, "[[220 sinosc] 0.1 * [y [440]]]"));
+    /* left alone: strings, characters, a bare $, and $digit (Max's $1) */
+    CHECK(joy_eval_keep(ctx, "[\"$f\" '$ $ $1 x] fill .") == JOY_OK);
+    CHECK(top_equals(ctx, "[\"$f\" '$ $ $1 x]"));
+    CHECK(joy_eval_keep(ctx, "[] fill .") == JOY_OK);
+    CHECK(top_equals(ctx, "[]"));
+    /* looked up when fill runs */
+    CHECK(joy_eval_keep(ctx, "DEFINE f == 330 . [$f] fill .") == JOY_OK);
+    CHECK(top_equals(ctx, "[330]"));
+
+    fill_err[0] = 0;
+    CHECK(joy_eval_keep(ctx, "[$none] fill .") != JOY_OK);
+    CHECK(strstr(fill_err, "fill: $none left no value") != NULL);
+    /* undefined: with undeferror the word's own error, else no value */
+    fill_err[0] = 0;
+    CHECK(joy_eval_keep(ctx, "[$nope] fill .") != JOY_OK);
+    CHECK(strstr(fill_err, "$nope left no value") != NULL);
+    joy_get_env(ctx)->config.undeferror = 1;
+    fill_err[0] = 0;
+    CHECK(joy_eval_keep(ctx, "[$nope] fill .") != JOY_OK);
+    CHECK(strstr(fill_err, "nope") != NULL);
+    joy_destroy(ctx);
+}
+
 int main(void)
 {
     test_roundtrip_and_map();
@@ -278,6 +399,9 @@ int main(void)
     test_message_trim();
     test_stdlib_basic();
     test_include_search();
+    test_flatten();
+    test_list_text();
+    test_fill();
     printf("joy_lists tests: %s\n", failed ? "FAILED" : "passed");
     return failed != 0;
 }

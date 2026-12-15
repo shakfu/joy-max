@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<?xml-stylesheet href="./_c74_ref.xsl" type="text/xsl"?>
+<c74object name="dsp_graph~" module="msp" category="joy-max">
+	<digest>Compile a stack-based (RPN) expression to a native DSP graph</digest>
+	<description>
+		Any message is compiled as an RPN expression: <m>440 sinosc 0.3 *</m>. Values left on the stack go to the signal outlets. Compiling takes microseconds and keeps the runtime value of each named param, so an expression can be edited while it plays. The audio thread runs the compiled graph with no allocation and no interpretation. See README.md for the full vocabulary.
+	</description>
+	<metadatalist>
+		<metadata name="author">Shakeeb Alireza</metadata>
+		<metadata name="tag">joy-max</metadata>
+		<metadata name="tag">MSP</metadata>
+	</metadatalist>
+	<objarglist>
+		<objarg name="inputs" optional="1" type="int">
+			<digest>Signal inlets, 1 to 8 (default 1). The expression reads them as in1..in8.</digest>
+		</objarg>
+		<objarg name="outputs" optional="1" type="int">
+			<digest>Signal outlets, 1 to 8 (default 1)</digest>
+		</objarg>
+		<objarg name="file" optional="1" type="symbol">
+			<digest>A .dsp file of def lines to load, found by Max's search path</digest>
+		</objarg>
+	</objarglist>
+	<inletlist>
+		<inlet id="0" type="signal/message">
+			<digest>Input 1, and every message</digest>
+		</inlet>
+	</inletlist>
+	<outletlist>
+		<outlet id="0" type="signal">
+			<digest>Output 1 (an mc signal of @chans channels)</digest>
+		</outlet>
+		<outlet id="1" type="message">
+			<digest>Info: param and status messages</digest>
+		</outlet>
+	</outletlist>
+	<methodlist>
+		<method name="anything">
+			<arglist><arg name="expression" type="list" /></arglist>
+			<digest>Compile and run an expression</digest>
+			<description>The message is the expression, selector included. On a compile error the running graph keeps playing.</description>
+		</method>
+		<method name="code">
+			<arglist><arg name="block" type="symbol" /></arglist>
+			<digest>Run an editor block</digest>
+			<description>Lines starting with def define; the other lines join into one expression. # starts a comment. Definitions apply only if every line succeeds. joy_code sends this message.</description>
+		</method>
+		<method name="param">
+			<arglist><arg name="name" type="symbol" /><arg name="value" type="float" /></arglist>
+			<digest>Set a named param without recompiling</digest>
+			<description>Smoothed over 10 ms. param name default restores the default and reports it on the info outlet. This message is applied at once from any thread; every other message runs on the main thread.</description>
+		</method>
+		<method name="params"><digest>Send param name value for each param out the info outlet</digest></method>
+		<method name="resetparams"><digest>Restore every param to its default, then report them as params does</digest></method>
+		<method name="def">
+			<arglist><arg name="name" type="symbol" /><arg name="body" type="list" /></arglist>
+			<digest>Define a function, inlined at compile time</digest>
+			<description>def param name number declares a header param that every expression has.</description>
+		</method>
+		<method name="undef"><arglist><arg name="name" type="symbol" /></arglist><digest>Remove a function or header param</digest></method>
+		<method name="cleardef"><digest>Remove every function and header param</digest></method>
+		<method name="load"><arglist><arg name="file" type="symbol" /></arglist><digest>Load def lines from a .dsp file</digest></method>
+		<method name="stop"><digest>Free the graph; output silence</digest></method>
+		<method name="status"><digest>Post the state and send status sr vs in out out the info outlet</digest></method>
+	</methodlist>
+	<attributelist>
+		<attribute name="chans" get="1" set="1" type="int" size="1">
+			<digest>Voices, one mc channel each (1 to 64); set it in the object box</digest>
+			<description>Each voice compiles the expression with the voice token set to its index (0-based) and voices set to @chans; noise generators decorrelate per voice. Voice v reads channel v mod n of an inlet carrying n channels. Changing it after the object is created has no effect.</description>
+		</attribute>
+		<attribute name="embed" get="1" set="1" type="int" size="1">
+			<digest>Save definitions, the expression and set param values with the patcher (default 0)</digest>
+		</attribute>
+		<attribute name="verbose" get="1" set="1" type="int" size="1">
+			<digest>Post compiles and DSP changes to the console</digest>
+		</attribute>
+	</attributelist>
+	<misc name="Buffers">
+		<entry name="peek, wave, play">
+			<description>index peek name reads channel 1 of buffer~ name at a frame index; phase wave name reads it as a wavetable over phase 0..1; trig rate play name plays it from the start on each rising trigger. All interpolate linearly and read the buffer's current size every block. The buffer~ name must be an identifier: letters, digits and _, not starting with a digit.</description>
+		</entry>
+	</misc>
+	<misc name="pattr">
+		<entry name="getvalueof / setvalueof">
+			<description>The value is the list name value name value ... of every param, so pattr, autopattr and pattrstorage store and recall params.</description>
+		</entry>
+	</misc>
+	<seealsolist>
+		<seealso name="joy~" />
+		<seealso name="joy_code" />
+		<seealso name="gen~" />
+		<seealso name="buffer~" />
+	</seealsolist>
+</c74object>

@@ -1,0 +1,20 @@
+{
+    "name": "joy-max",
+    "displayname": "joy-max",
+    "version": "0.3.0",
+    "author": "Shakeeb Alireza",
+    "description": "Joy, a concatenative language, and a compiled stack-based DSP graph for Max: joy, joy~, dsp_graph~ and the joy_code editor.",
+    "tags": ["dsp", "live coding", "language", "editor", "mc"],
+    "website": "",
+    "max_version_min": "8.0",
+    "os": {
+        "macintosh": {
+            "platform": ["aarch64", "x64"],
+            "min_version": "none"
+        },
+        "windows": {
+            "platform": [],
+            "min_version": "none"
+        }
+    }
+}

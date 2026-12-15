@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `joy_add_builtin(ctx, name, proc)` adds a builtin written by the embedder. A Max external uses it for words that send messages to its patch. Builtin names now print from the symbol table, so a host builtin in a quotation prints by name; `opername` alone returned `__ILLEGAL` for it.
+
 - `joy_set_time_limit(ctx, ms)` stops an outermost eval after `ms` milliseconds with the new `JOY_ERROR_TIMEOUT`. An embedder that evaluates on its host's main thread, such as a Max external, could not stop an endless loop. A limit checked in `exec_term` over a cross-thread interrupt flag, because a blocked host thread cannot deliver the interrupt. The clock is read every 1024 operations; one builtin looping in C is not stopped.
 
 - **Unbounded recursion is a runtime error, "recursion too deep"; it crashed.** `exec_term` checks the stack address against a floor set when an eval starts. The floor comes from the running thread's real stack bounds, less a 128 KB reserve, because an embedder's threads can have much smaller stacks than the CLI's main thread. An address bound rather than a depth counter, because errors `longjmp` past the frames that would decrement a counter. C recursion that does not pass through `exec_term` is not bounded: reading, printing or collecting a deeply nested list.
@@ -17,6 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `joy-lsp` negotiates `positionEncoding` (LSP 3.17). It uses `utf-8` when the client offers it, else the default `utf-16`. Before, columns were bytes in both directions, so every position after a non-ASCII character on its line was wrong in UTF-16 clients.
 
 ### Fixed
+
+- **`$` before a digit hung the scanner.** `$1` was classed as a number, `strtoll` rejected it, and the unread text was pushed back and scanned again forever. A word starting with `$` is now never numeric, so `$1` is the word `$1`.
 
 - **`include` from pushed-back input read the file too late.** Unread pushback was read before the included file. Embedded strings read the file only after the rest of the string. In the REPL the file was never read, since each line ends with the pushback empty. Each include level now reads pushback only above the depth at which it was opened. A runtime error in the REPL also closes the files its line included; otherwise the next line was split around the rest of the file.
 

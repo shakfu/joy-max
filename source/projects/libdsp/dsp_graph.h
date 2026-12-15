@@ -122,10 +122,38 @@ typedef enum {
     DSP_SAH,
     DSP_LATCH,
     DSP_COUNTER,
+    /* sample tables (host buffers) */
+    DSP_PEEK,
+    DSP_WAVE,
+    DSP_PLAY,
     /* feedback */
     DSP_FBREAD,
     DSP_FBWRITE,
 } dsp_node_type;
+
+/* ---- host sample tables ---- */
+
+/* Host access to sample tables (Max buffer~). Must outlive every graph
+ * compiled with it. */
+typedef struct {
+    void* host;
+    /* Message thread, at compile: a handle for name, or NULL on failure
+     * (compile error). The table need not exist yet. */
+    void* (*acquire)(void* host, const char* name);
+    /* Message thread, from dsp_graph_free. */
+    void  (*release)(void* host, void* handle);
+    /* Audio thread, once per block per node: channel-interleaved samples, or
+     * NULL when there is no table (node outputs 0; unlock is not called).
+     * Writes frame count, channel count and the table's sample rate. */
+    const float* (*lock)(void* handle, long* frames, long* channels, double* sr);
+    void  (*unlock)(void* handle);
+} dsp_table_host;
+
+typedef struct {
+    int voice;                     /* value of the `voice` token, 0-based */
+    int voices;                    /* value of the `voices` token, >= 1 */
+    const dsp_table_host* tables;  /* NULL: peek, wave and play are compile errors */
+} dsp_compile_options;
 
 /* ---- node struct ---- */
 
@@ -269,6 +297,13 @@ typedef struct dsp_node {
         struct {
             int     bus_idx;
         } fb;                       /* DSP_FBREAD, DSP_FBWRITE */
+        struct {
+            const dsp_table_host* host;
+            void*   handle;         /* from host->acquire */
+            double  pos;            /* DSP_PLAY: frame position, -1 before a trigger */
+            double  prev_trig;      /* DSP_PLAY */
+            double  inv_sr;         /* DSP_PLAY: 1 / graph sample rate */
+        } table;                    /* DSP_PEEK, DSP_WAVE, DSP_PLAY */
     } state;
 } dsp_node;
 
@@ -287,6 +322,7 @@ typedef struct {
     int         fb_writer_count;
     dsp_param   params[DSP_MAX_PARAMS];
     int         param_count;
+    const dsp_table_host* tables;       /* releases table handles on free */
 } dsp_graph;
 
 /*
@@ -331,6 +367,17 @@ dsp_graph* dsp_compile(const char* expr, double sr, long vs,
                        char* err, int errlen);
 
 /*
+ * dsp_compile with options: the `voice` and `voices` tokens, and host tables
+ * for peek, wave and play. opts NULL: voice 0, voices 1, no tables.
+ * Noise seeds also depend on the voice, so voices decorrelate; voice 0
+ * matches dsp_compile.
+ */
+dsp_graph* dsp_compile_ex(const char* expr, double sr, long vs,
+                          const dsp_func_table* funcs,
+                          const dsp_compile_options* opts,
+                          char* err, int errlen);
+
+/*
  * Process one block through the graph.
  * ins/outs are Max signal buffer arrays. n = sampleframes.
  */
@@ -371,6 +418,10 @@ void dsp_graph_inherit_params(dsp_graph* dst, const dsp_graph* src);
  * message thread. dsp_slot_replace frees the previous graph. */
 void       dsp_slot_init(dsp_graph_slot* s);
 void       dsp_slot_replace(dsp_graph_slot* s, dsp_graph* g);
+/* dsp_slot_replace in two steps, so a caller can lock only the exchange:
+ * retire waits for a block that may hold old, then frees it. */
+dsp_graph* dsp_slot_exchange(dsp_graph_slot* s, dsp_graph* g);
+void       dsp_slot_retire(dsp_graph_slot* s, dsp_graph* old);
 dsp_graph* dsp_slot_get(dsp_graph_slot* s);
 int        dsp_slot_process(dsp_graph_slot* s,
                             double** ins, long numins,
@@ -397,6 +448,21 @@ void dsp_func_clear(dsp_func_table* ft);
  */
 int  dsp_func_load_text(dsp_func_table* ft, const char* text,
                         char* err, int errlen);
+
+/*
+ * Header params ("def param <name> <default>", default printed with %.17g),
+ * then functions ("def <name> <body>"), one per line. Feeding the text to
+ * dsp_func_load_text rebuilds an equal table. Returns the length written, or
+ * -1 if it does not fit in outlen (out then holds "").
+ */
+int  dsp_func_table_text(const dsp_func_table* ft, char* out, int outlen);
+
+/*
+ * v as the shortest text that reads back as v, always with a '.' or an
+ * exponent so Joy reads a float ("220.0", "0.1", "1e+20"). Max's
+ * atom_gettext keeps 6 digits. Returns snprintf's result.
+ */
+int  dsp_format_number(char* buf, size_t n, double v);
 
 /*
  * Split an editor block (the `code` message). '#' comments run to the end

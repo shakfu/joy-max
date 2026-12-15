@@ -85,9 +85,7 @@ static struct {
  * tablesize - return the size of the table, to be used when searching from the
  *	       end of the table to the start.
  */
-#if defined(BYTECODE) || defined(COMPILER)
 int tablesize(void) { return sizeof(optable) / sizeof(optable[0]); }
-#endif
 
 /*
  * nickname - return the name of an operator. If the operator starts with a
@@ -138,6 +136,19 @@ int operindex(pEnv env, proc_t proc)
 #endif
         return kh_val(env->prim, key);
     return 0; /* if not found, return 0 */
+}
+
+/*
+ * procname - the name of a builtin, host builtins included. nick selects the
+ *	      nickname of an optable operator.
+ */
+char* procname(pEnv env, proc_t proc, int nick)
+{
+    int i = operindex(env, proc);
+
+    if (i < tablesize())
+        return nick ? nickname(i) : opername(i);
+    return vec_at(env->symtab, i).name;
 }
 
 /*
@@ -241,4 +252,36 @@ void inisymboltable(pEnv env) /* initialise */
         kh_val(env->prim, key) = i;
         vec_push(env->symtab, ent);
     }
+}
+
+/*
+ * addbuiltin - make proc a builtin called name. Returns 0 if name or proc is
+ * taken.
+ */
+int addbuiltin(pEnv env, const char* name, proc_t proc)
+{
+    Entry ent;
+    khint_t key;
+    int index, rv;
+
+    if (!name || !*name || !proc || qualify(env, (char*)name))
+        return 0;
+    index = vec_size(env->symtab);
+    memset(&ent, 0, sizeof(ent));
+    ent.name = strdup(name);
+    ent.flags = OK;
+    ent.u.proc = proc;
+#ifdef USE_KHASHL
+    key = funtab_put(env->prim, (uint64_t)proc, &rv);
+#else
+    key = kh_put(Funtab, env->prim, (uint64_t)proc, &rv);
+#endif
+    if (rv <= 0) { /* failed, or proc is already a builtin */
+        free(ent.name);
+        return 0;
+    }
+    kh_val(env->prim, key) = index;
+    addsymbol(env, ent, index);
+    vec_push(env->symtab, ent);
+    return 1;
 }

@@ -3281,10 +3281,343 @@ TEST(code_split_expr_too_long) {
     PASS();
 }
 
+/* ---- host tables (peek, wave, play) and voices ---- */
+
+/* fake host: up to 4 named tables over static float arrays */
+typedef struct {
+    const char* name;
+    float*      data;
+    long        frames;
+    long        channels;
+    double      sr;
+    int         missing;    /* lock returns NULL */
+    int         locks, unlocks;
+} fake_table;
+
+static fake_table fake_tabs[4];
+static int fake_acquired, fake_released, fake_fail_acquire;
+
+static void* fake_acquire(void* host, const char* name)
+{
+    (void)host;
+    if (fake_fail_acquire) return NULL;
+    for (int i = 0; i < 4; i++)
+        if (fake_tabs[i].name && strcmp(fake_tabs[i].name, name) == 0) {
+            fake_acquired++;
+            return &fake_tabs[i];
+        }
+    return NULL;
+}
+static void fake_release(void* host, void* h) { (void)host; (void)h; fake_released++; }
+static const float* fake_lock(void* h, long* frames, long* channels, double* sr)
+{
+    fake_table* t = (fake_table*)h;
+    if (t->missing) return NULL;
+    t->locks++;
+    *frames = t->frames;
+    *channels = t->channels;
+    *sr = t->sr;
+    return t->data;
+}
+static void fake_unlock(void* h) { ((fake_table*)h)->unlocks++; }
+
+static const dsp_table_host fake_host = { NULL, fake_acquire, fake_release, fake_lock, fake_unlock };
+
+/* tbl: 4 frames mono 0 10 20 30; st: 3 frames stereo, channel 1 = 1 2 3 */
+static float tbl_data[4] = { 0, 10, 20, 30 };
+static float st_data[6] = { 1, -1, 2, -2, 3, -3 };
+
+static void fake_reset(void)
+{
+    memset(fake_tabs, 0, sizeof(fake_tabs));
+    fake_tabs[0] = (fake_table){ "tbl", tbl_data, 4, 1, SR, 0, 0, 0 };
+    fake_tabs[1] = (fake_table){ "st", st_data, 3, 2, SR, 0, 0, 0 };
+    fake_acquired = fake_released = fake_fail_acquire = 0;
+}
+
+static dsp_graph* compile_tables(const char* expr, int voice, int voices)
+{
+    char err[DSP_ERR_BUF];
+    dsp_compile_options o = { voice, voices, &fake_host };
+    dsp_graph* g = dsp_compile_ex(expr, SR, VS, NULL, &o, err, DSP_ERR_BUF);
+    if (!g) printf("\n    compile error: %s ", err);
+    return g;
+}
+
+TEST(peek_interpolates_and_clamps) {
+    fake_reset();
+    double out[VS];
+    double* outs[] = { out };
+    const double idx[] = { 0, 1, 1.5, 2.25, 3, 7, -2 };
+    const double want[] = { 0, 10, 15, 22.5, 30, 30, 0 };
+    for (int k = 0; k < 7; k++) {
+        char expr[64];
+        snprintf(expr, sizeof expr, "%g peek tbl", idx[k]);
+        dsp_graph* g = compile_tables(expr, 0, 1);
+        ASSERT(g != NULL);
+        dsp_graph_process(g, NULL, 0, outs, 1, VS);
+        ASSERT_NEAR(out[0], want[k], 1e-9);
+        ASSERT_NEAR(out[VS - 1], want[k], 1e-9);
+        dsp_graph_free(g);
+    }
+    /* stereo table: channel 1 only */
+    dsp_graph* g = compile_tables("1.5 peek st", 0, 1);
+    ASSERT(g != NULL);
+    dsp_graph_process(g, NULL, 0, outs, 1, VS);
+    ASSERT_NEAR(out[0], 2.5, 1e-9);
+    dsp_graph_free(g);
+    ASSERT(fake_tabs[0].locks == fake_tabs[0].unlocks);
+    ASSERT(fake_acquired == fake_released);
+    PASS();
+}
+
+TEST(wave_wraps_interpolation) {
+    fake_reset();
+    double out[VS];
+    double* outs[] = { out };
+    /* phase * 4 frames; 0.875 -> frame 3.5, halfway from 30 back to 0 */
+    const double ph[] = { 0, 0.25, 0.375, 0.875, 1.25, -0.25 };
+    const double want[] = { 0, 10, 15, 15, 10, 30 };
+    for (int k = 0; k < 6; k++) {
+        char expr[64];
+        snprintf(expr, sizeof expr, "%g wave tbl", ph[k]);
+        dsp_graph* g = compile_tables(expr, 0, 1);
+        ASSERT(g != NULL);
+        dsp_graph_process(g, NULL, 0, outs, 1, VS);
+        ASSERT_NEAR(out[0], want[k], 1e-9);
+        dsp_graph_free(g);
+    }
+    PASS();
+}
+
+TEST(play_trigger_rate_end_retrigger) {
+    fake_reset();
+    double out[VS];
+    double* outs[] = { out };
+    /* impulse at 1 Hz: one trigger on sample 0 of the first block */
+    dsp_graph* g = compile_tables("1 impulse 0.5 play tbl", 0, 1);
+    ASSERT(g != NULL);
+    dsp_graph_process(g, NULL, 0, outs, 1, VS);
+    /* rate 0.5: position 3.5 is inside [0, 4) and holds the last frame; 4 is past the end */
+    const double want[] = { 0, 5, 10, 15, 20, 25, 30, 30, 0 };
+    for (int i = 0; i < 9; i++)
+        ASSERT_NEAR(out[i], want[i], 1e-9);
+    dsp_graph_free(g);
+
+    /* no trigger yet: silent */
+    g = compile_tables("0 1 play tbl", 0, 1);
+    ASSERT(g != NULL);
+    dsp_graph_process(g, NULL, 0, outs, 1, VS);
+    for (int i = 0; i < VS; i++)
+        ASSERT(out[i] == 0.0);
+    dsp_graph_free(g);
+
+    /* retrigger: 16 Hz impulse at sr 44100 has period ~2756 samples; use a
+     * square gate from a fast phasor instead: rising edges every 8 samples */
+    g = compile_tables("5512.5 phasor 0.5 lt 1 play tbl", 0, 1);
+    ASSERT(g != NULL);
+    dsp_graph_process(g, NULL, 0, outs, 1, VS);
+    /* gate high on samples 0..3, low 4..7, high again at 8: restarts */
+    ASSERT_NEAR(out[0], 0, 1e-9);
+    ASSERT_NEAR(out[3], 30, 1e-9);
+    ASSERT_NEAR(out[4], 0, 1e-9);      /* past the end */
+    ASSERT_NEAR(out[8], 0, 1e-9);      /* restarted at frame 0 */
+    ASSERT_NEAR(out[9], 10, 1e-9);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(play_scales_by_table_sr) {
+    fake_reset();
+    fake_tabs[0].sr = SR / 2;      /* half-rate table: rate 1 advances 0.5 frame */
+    double out[VS];
+    double* outs[] = { out };
+    dsp_graph* g = compile_tables("1 impulse 1 play tbl", 0, 1);
+    ASSERT(g != NULL);
+    dsp_graph_process(g, NULL, 0, outs, 1, VS);
+    ASSERT_NEAR(out[1], 5, 1e-9);
+    ASSERT_NEAR(out[2], 10, 1e-9);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(table_missing_gives_zeros) {
+    fake_reset();
+    fake_tabs[0].missing = 1;
+    double out[VS];
+    double* outs[] = { out };
+    const char* exprs[] = { "2 peek tbl", "0.5 wave tbl", "1 impulse 1 play tbl" };
+    for (int k = 0; k < 3; k++) {
+        dsp_graph* g = compile_tables(exprs[k], 0, 1);
+        ASSERT(g != NULL);
+        for (int i = 0; i < VS; i++) out[i] = 99;
+        dsp_graph_process(g, NULL, 0, outs, 1, VS);
+        for (int i = 0; i < VS; i++)
+            ASSERT(out[i] == 0.0);
+        dsp_graph_free(g);
+    }
+    ASSERT(fake_tabs[0].unlocks == 0);
+    PASS();
+}
+
+TEST(table_resized_between_blocks) {
+    fake_reset();
+    double out[VS];
+    double* outs[] = { out };
+    dsp_graph* g = compile_tables("3 peek tbl", 0, 1);
+    ASSERT(g != NULL);
+    dsp_graph_process(g, NULL, 0, outs, 1, VS);
+    ASSERT_NEAR(out[0], 30, 1e-9);
+    fake_tabs[0].frames = 2;           /* shrunk: index 3 clamps to frame 1 */
+    dsp_graph_process(g, NULL, 0, outs, 1, VS);
+    ASSERT_NEAR(out[0], 10, 1e-9);
+    fake_tabs[0].frames = 0;           /* empty: zeros, and still unlocked */
+    dsp_graph_process(g, NULL, 0, outs, 1, VS);
+    ASSERT(out[0] == 0.0);
+    ASSERT(fake_tabs[0].locks == fake_tabs[0].unlocks);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(table_compile_errors_release) {
+    char err[DSP_ERR_BUF];
+    fake_reset();
+    dsp_compile_options o = { 0, 1, &fake_host };
+    /* acquire fails */
+    fake_fail_acquire = 1;
+    ASSERT(dsp_compile_ex("0 peek tbl", SR, VS, NULL, &o, err, DSP_ERR_BUF) == NULL);
+    ASSERT(strstr(err, "tbl") != NULL);
+    fake_fail_acquire = 0;
+    /* acquired, then underflow (play needs 2): released */
+    ASSERT(dsp_compile_ex("0 play tbl", SR, VS, NULL, &o, err, DSP_ERR_BUF) == NULL);
+    /* acquired twice, then an unknown token */
+    ASSERT(dsp_compile_ex("0 peek tbl 0 wave st + bogus", SR, VS, NULL, &o, err, DSP_ERR_BUF) == NULL);
+    ASSERT(fake_acquired == 3);
+    ASSERT(fake_released == 3);
+    /* missing name */
+    ASSERT(dsp_compile_ex("0 peek", SR, VS, NULL, &o, err, DSP_ERR_BUF) == NULL);
+    ASSERT(dsp_compile_ex("0 peek 5", SR, VS, NULL, &o, err, DSP_ERR_BUF) == NULL);
+    /* no tables: an error, not a crash */
+    ASSERT(dsp_compile("0 peek tbl", SR, VS, NULL, err, DSP_ERR_BUF) == NULL);
+    ASSERT(strstr(err, "peek") != NULL);
+    /* keywords cannot be rebound */
+    dsp_func_table ft;
+    dsp_func_table_init(&ft);
+    ASSERT(!dsp_func_define(&ft, "wave", "1", err, DSP_ERR_BUF));
+    /* voice is a builtin: a def shadows it, a header param cannot take it */
+    ASSERT(!dsp_func_define(&ft, "param", "voices 1", err, DSP_ERR_BUF));
+    ASSERT(dsp_func_define(&ft, "voice", "7", err, DSP_ERR_BUF));
+    {
+        dsp_compile_options v3 = { 3, 4, NULL };
+        dsp_graph* gv = dsp_compile_ex("voice voices", SR, VS, &ft, &v3, err, DSP_ERR_BUF);
+        ASSERT(gv != NULL);
+        ASSERT(gv->root[0]->state.constant == 7.0);
+        ASSERT(gv->root[1]->state.constant == 4.0);
+        dsp_graph_free(gv);
+        gv = dsp_compile_ex("1 let voices voices", SR, VS, NULL, &v3, err, DSP_ERR_BUF);
+        ASSERT(gv != NULL);
+        ASSERT(gv->root[0]->state.constant == 1.0);
+        dsp_graph_free(gv);
+    }
+    ASSERT(dsp_compile("1 let play play", SR, VS, NULL, err, DSP_ERR_BUF) == NULL);
+    /* a def body cannot take its caller's token as the name */
+    ASSERT(dsp_func_define(&ft, "rd", "peek", err, DSP_ERR_BUF));
+    ASSERT(dsp_compile_ex("0 rd tbl", SR, VS, &ft, &o, err, DSP_ERR_BUF) == NULL);
+    ASSERT(fake_released == fake_acquired);
+    PASS();
+}
+
+TEST(voice_tokens_fold) {
+    char err[DSP_ERR_BUF];
+    double out[VS];
+    double* outs[] = { out };
+    dsp_compile_options o = { 2, 5, NULL };
+    dsp_graph* g = dsp_compile_ex("voice 10 * voices +", SR, VS, NULL, &o, err, DSP_ERR_BUF);
+    ASSERT(g != NULL);
+    dsp_graph_process(g, NULL, 0, outs, 1, VS);
+    ASSERT_NEAR(out[0], 25, 1e-12);
+    ASSERT(g->root[0]->type == DSP_CONST);
+    dsp_graph_free(g);
+    /* defaults: voice 0, voices 1 */
+    g = dsp_compile("voice voices", SR, VS, NULL, err, DSP_ERR_BUF);
+    ASSERT(g != NULL);
+    ASSERT(g->root[0]->state.constant == 0.0);
+    ASSERT(g->root[1]->state.constant == 1.0);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(noise_decorrelates_voices) {
+    char err[DSP_ERR_BUF];
+    double a[VS], b[VS], c[VS];
+    double* oa[] = { a };
+    double* ob[] = { b };
+    double* oc[] = { c };
+    dsp_compile_options v0 = { 0, 2, NULL }, v1 = { 1, 2, NULL };
+    const char* exprs[] = { "noise", "pink", "brown", "1000 dust" };
+    for (int k = 0; k < 4; k++) {
+        dsp_graph* g0 = dsp_compile_ex(exprs[k], SR, VS, NULL, &v0, err, DSP_ERR_BUF);
+        dsp_graph* g1 = dsp_compile_ex(exprs[k], SR, VS, NULL, &v1, err, DSP_ERR_BUF);
+        dsp_graph* gd = dsp_compile(exprs[k], SR, VS, NULL, err, DSP_ERR_BUF);
+        ASSERT(g0 && g1 && gd);
+        dsp_graph_process(g0, NULL, 0, oa, 1, VS);
+        dsp_graph_process(g1, NULL, 0, ob, 1, VS);
+        dsp_graph_process(gd, NULL, 0, oc, 1, VS);
+        ASSERT(memcmp(a, c, sizeof a) == 0);
+        ASSERT(memcmp(a, b, sizeof a) != 0);
+        dsp_graph_free(g0);
+        dsp_graph_free(g1);
+        dsp_graph_free(gd);
+    }
+    /* voice 0 keeps the old seed: node 1, 0x12345678ABCDEF01 ^ GOLDEN */
+    uint64_t x = 0x12345678ABCDEF01ULL ^ 0x9E3779B97F4A7C15ULL;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    dsp_graph* g = dsp_compile_ex("noise", SR, VS, NULL, &v0, err, DSP_ERR_BUF);
+    ASSERT(g != NULL);
+    dsp_graph_process(g, NULL, 0, oa, 1, VS);
+    ASSERT(a[0] == (double)(int64_t)x / (double)INT64_MAX);
+    dsp_graph_free(g);
+    PASS();
+}
+
+TEST(func_table_text_round_trip) {
+    char err[DSP_ERR_BUF];
+    dsp_func_table ft, back;
+    dsp_func_table_init(&ft);
+    dsp_func_table_init(&back);
+    ASSERT(dsp_func_define(&ft, "param", "cut 0.1", err, DSP_ERR_BUF));
+    ASSERT(dsp_func_define(&ft, "param", "freq 440", err, DSP_ERR_BUF));
+    ASSERT(dsp_func_define(&ft, "osc2", "dup 1.003 * sinosc swap sinosc + 0.5 *", err, DSP_ERR_BUF));
+    ASSERT(dsp_func_define(&ft, "lp", "cut 1000 * 0.707 svflp", err, DSP_ERR_BUF));
+    char text[4096];
+    int n = dsp_func_table_text(&ft, text, sizeof text);
+    ASSERT(n == (int)strlen(text));
+    ASSERT(strncmp(text, "def param cut ", 14) == 0);
+    ASSERT(dsp_func_load_text(&back, text, err, DSP_ERR_BUF) == 4);
+    ASSERT(back.param_count == 2 && back.count == 2);
+    for (int i = 0; i < 2; i++) {
+        ASSERT(strcmp(back.params[i].name, ft.params[i].name) == 0);
+        ASSERT(back.params[i].deflt == ft.params[i].deflt);
+        ASSERT(strcmp(back.funcs[i].name, ft.funcs[i].name) == 0);
+        ASSERT(strcmp(back.funcs[i].body, ft.funcs[i].body) == 0);
+    }
+    /* empty table */
+    dsp_func_table_init(&back);
+    ASSERT(dsp_func_table_text(&back, text, sizeof text) == 0 && text[0] == '\0');
+    /* does not fit: -1 and "" */
+    ASSERT(dsp_func_table_text(&ft, text, n) == -1);
+    ASSERT(text[0] == '\0');
+    ASSERT(dsp_func_table_text(&ft, text, n + 1) == n);
+    /* a default that would not print back is refused */
+    ASSERT(!dsp_func_define(&ft, "param", "big 1e999", err, DSP_ERR_BUF));
+    ASSERT(strstr(err, "finite") != NULL);
+    PASS();
+}
+
 /* ---- vocabulary (dsp_builtin_name) ---- */
 
 TEST(builtin_names_compile) {
-    int count = 0, saw_add = 0, saw_sinosc = 0, saw_in8 = 0;
+    int count = 0, saw_add = 0, saw_sinosc = 0, saw_in8 = 0, saw_tables = 0, saw_voice = 0;
     int n_in = 0;
     const char* name;
     for (int i = 0; (name = dsp_builtin_name(i, &n_in)) != NULL; i++) {
@@ -3295,6 +3628,8 @@ TEST(builtin_names_compile) {
         saw_add |= strcmp(name, "add") == 0;
         saw_sinosc |= strcmp(name, "sinosc") == 0;
         saw_in8 |= strcmp(name, "in8") == 0;
+        saw_tables += !strcmp(name, "peek") || !strcmp(name, "wave") || !strcmp(name, "play");
+        saw_voice += !strcmp(name, "voice") || !strcmp(name, "voices");
         if (n_in < 0)
             continue;
         /* every op with a fixed arity compiles given that many constants */
@@ -3302,23 +3637,60 @@ TEST(builtin_names_compile) {
         for (int k = 0; k < n_in; k++)
             strcat(expr, "0.5 ");
         strcat(expr, name);
+        int is_table = !strcmp(name, "peek") || !strcmp(name, "wave") || !strcmp(name, "play");
+        if (is_table) {
+            fake_reset();
+            strcat(expr, " tbl");
+        }
         char err[DSP_ERR_BUF];
-        dsp_graph* g = dsp_compile(expr, SR, VS, NULL, err, DSP_ERR_BUF);
+        dsp_compile_options o = { 0, 1, &fake_host };
+        dsp_graph* g = dsp_compile_ex(expr, SR, VS, NULL, is_table ? &o : NULL, err, DSP_ERR_BUF);
         if (!g)
             printf("\n    %s: %s ", expr, err);
         ASSERT(g != NULL);
         dsp_graph_free(g);
     }
     ASSERT(saw_add && saw_sinosc && saw_in8);
+    ASSERT(saw_tables == 3 && saw_voice == 2);
     ASSERT(count > 60);
     ASSERT(dsp_builtin_name(-1, NULL) == NULL);
     ASSERT(dsp_builtin_name(count, NULL) == NULL);
     PASS();
 }
 
+TEST(format_number) {
+    char b[40];
+    struct { double v; const char* text; } cases[] = {
+        {0.123456789, "0.123456789"}, {0.1, "0.1"}, {220.0, "220.0"},
+        {-2.5, "-2.5"}, {0.0, "0.0"}, {1e20, "1e+20"}, {1e-7, "1e-07"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        dsp_format_number(b, sizeof b, cases[i].v);
+        ASSERT(strcmp(b, cases[i].text) == 0);
+    }
+    /* every double reads back exactly, and the parser takes the text */
+    double vs[] = {1.0 / 3.0, M_PI, 1e-300, 123456.789012345678, -0.0000123};
+    for (size_t i = 0; i < sizeof vs / sizeof vs[0]; i++) {
+        dsp_format_number(b, sizeof b, vs[i]);
+        ASSERT(strtod(b, NULL) == vs[i]);
+        ASSERT(strpbrk(b, ".e") != NULL);
+    }
+    dsp_format_number(b, sizeof b, 0.123456789);
+    char expr[64];
+    snprintf(expr, sizeof expr, "%s 1000000 * 123456 -", b);
+    double out_buf[VS];
+    double* outs[] = { out_buf };
+    dsp_graph* g = compile_and_process(expr, outs, 1);
+    ASSERT(g != NULL);
+    ASSERT_NEAR(out_buf[0], 0.789, 1e-6); /* 6 digits would give 1.0 */
+    dsp_graph_free(g);
+    PASS();
+}
+
 int main(void)
 {
     printf("dsp_graph tests:\n\n");
+    run_test_format_number();
 
     /* compilation */
     run_test_compile_const();
@@ -3529,6 +3901,18 @@ int main(void)
     run_test_brown_bounded();
     run_test_prelude_scale_smoothstep_pluck();
     run_test_svf_zero_q_finite();
+
+    /* host tables and voices */
+    run_test_peek_interpolates_and_clamps();
+    run_test_wave_wraps_interpolation();
+    run_test_play_trigger_rate_end_retrigger();
+    run_test_play_scales_by_table_sr();
+    run_test_table_missing_gives_zeros();
+    run_test_table_resized_between_blocks();
+    run_test_table_compile_errors_release();
+    run_test_voice_tokens_fold();
+    run_test_noise_decorrelates_voices();
+    run_test_func_table_text_round_trip();
 #ifdef DSP_EXAMPLES_DIR
     run_test_example_files_compile();
     run_test_euclid_patterns();
