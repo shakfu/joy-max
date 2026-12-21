@@ -4,7 +4,7 @@
         "appversion": {
             "major": 9,
             "minor": 2,
-            "revision": 1,
+            "revision": 2,
             "architecture": "x64",
             "modernui": 1
         },
@@ -70,9 +70,9 @@
                 "box": {
                     "file": "",
                     "id": "obj-ed1",
-                    "joy_code_caret": 200,
+                    "joy_code_caret": 116,
                     "joy_code_scroll": 0.0,
-                    "joy_code_text": "# Cmd-Return evaluates the unit under the caret: the run of\n# items up to its '.'. Shift-Return: the line. Cmd-Shift-Return: all.\nDEFINE\n    sq == dup *;\n    cube == dup sq * .\n\n[1 2 3 4] [cube] map .\n",
+                    "joy_code_text": "# Cmd-Return evaluates the unit under the caret: the run of\n# items up to its '.'. Shift-Return: the line. Shift-Cmd-Return: all.\nDEFINE\n    sq == dup *;\n    cube == dup sq * .\n\n[1 2 3 4] [cube] map .\n",
                     "maxclass": "joy_code",
                     "numinlets": 1,
                     "numoutlets": 1,
@@ -129,7 +129,7 @@
                     "dialect": "dsp",
                     "file": "",
                     "id": "obj-ed2",
-                    "joy_code_caret": 152,
+                    "joy_code_caret": 154,
                     "joy_code_scroll": 0.0,
                     "joy_code_text": "# @dialect dsp: def lines define, the other lines\n# of a paragraph compile as one expression.\ndef voice 220 sawbl 1200 0.6 ladder\n\nvoice 0.5 param gain *\n",
                     "maxclass": "joy_code",
@@ -148,6 +148,10 @@
                     "numoutlets": 2,
                     "outlettype": [ "signal", "" ],
                     "patching_rect": [ 424.0, 322.0, 100.0, 22.0 ],
+                    "saved_object_attributes": {
+                        "parameter_enable": 0,
+                        "parameter_mappable": 0
+                    },
                     "text": "dsp_graph~ 1 1"
                 }
             },
@@ -184,8 +188,8 @@
                 "box": {
                     "file": "",
                     "id": "obj-ed3",
-                    "joy_code_caret": 259,
-                    "joy_code_scroll": 13.0,
+                    "joy_code_caret": 134,
+                    "joy_code_scroll": 0.0,
                     "joy_code_text": "# [joy~] tries DSP first. This block is\n# not DSP, so it runs as Joy. The list\n# left on the stack loops as a wavetable:\n# 100 samples of a falling saw.\n# Cmd-Shift-Return sends the block.\nDEFINE\n    saw == dup size 0.004 * 0.2 - swons .\n\n[] 100 [saw] times .\n\n\n",
                     "maxclass": "joy_code",
                     "numinlets": 1,
@@ -203,6 +207,10 @@
                     "numoutlets": 2,
                     "outlettype": [ "signal", "" ],
                     "patching_rect": [ 824.0, 322.0, 70.0, 22.0 ],
+                    "saved_object_attributes": {
+                        "parameter_enable": 0,
+                        "parameter_mappable": 0
+                    },
                     "text": "joy~ 1 1"
                 }
             },

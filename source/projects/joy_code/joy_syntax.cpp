@@ -3,19 +3,21 @@
 
 #include "joy_syntax.h"
 
-#include <cctype>
+#include "mxcode/core/palette.h"
+
 #include <tree_sitter/api.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <unordered_map>
-#include <unordered_set>
 
 extern "C" const TSLanguage *tree_sitter_joy(void);
 extern "C" const TSLanguage *tree_sitter_joydsp(void);
-extern "C" const char *dsp_builtin_name(int i, int *n_inputs); /* libdsp */
 
-namespace joy_code {
+using namespace mxc;
+
+namespace joyc {
 
 /* --- dialects and vocabulary ---------------------------------------------- */
 
@@ -31,7 +33,7 @@ bool dialect_find(const std::string &name, Dialect *out) {
 }
 
 bool dialect_for_path(const std::string &path, Dialect *out) {
-	const size_t dot = path.find_last_of("./");
+	const size_t dot = path.find_last_of("./\\");
 	if (dot == std::string::npos || path[dot] != '.')
 		return false;
 	std::string ext = path.substr(dot + 1);
@@ -49,15 +51,24 @@ struct JoyRow {
 };
 
 const JoyRow kJoyRows[] = {
-#include "joy_words.inc"
+#include "vocab/joy_words.inc"
+};
+
+struct DspRow {
+	const char *name;
+	int inputs; /* -1 = unknown */
+};
+
+const DspRow kDspRows[] = {
+#include "vocab/dsp_words.inc"
 };
 
 std::vector<Word> joy_words() {
 	std::vector<Word> v;
 	for (const JoyRow &r : kJoyRows)
-		v.push_back(Word{r.name, r.sig, r.combinator ? Combinator : Builtin});
+		v.push_back(Word{r.name, r.sig, r.combinator ? RoleType : RoleBuiltin});
 	for (const char *k : {"LIBRA", "DEFINE", "HIDE", "IN", "END", "MODULE", "PRIVATE", "PUBLIC", "CONST", "INLINE"})
-		v.push_back(Word{k, "", Keyword});
+		v.push_back(Word{k, "", RoleKeyword});
 	return v;
 }
 
@@ -68,16 +79,15 @@ bool dsp_special(const std::string &n) {
 
 std::vector<Word> dsp_words() {
 	std::vector<Word> v;
-	int n_in = 0;
-	for (int i = 0; const char *name = dsp_builtin_name(i, &n_in); ++i) {
-		const std::string n = name;
-		const TokenType role = (n == "let" || n == "param") ? Keyword : dsp_special(n) ? Special : Builtin;
+	for (const DspRow &r : kDspRows) {
+		const std::string n = r.name;
+		const int role = (n == "let" || n == "param") ? RoleKeyword : dsp_special(n) ? RoleSpecial : RoleBuiltin;
 		std::string sig;
-		if (n_in >= 0)
-			sig = std::to_string(n_in) + (n_in == 1 ? " input" : " inputs");
+		if (r.inputs >= 0)
+			sig = std::to_string(r.inputs) + (r.inputs == 1 ? " input" : " inputs");
 		v.push_back(Word{n, sig, role});
 	}
-	v.push_back(Word{"def", "", Keyword});
+	v.push_back(Word{"def", "", RoleKeyword});
 	return v;
 }
 
@@ -105,7 +115,7 @@ const Vocab &vocab(Dialect d) {
 }
 
 /* Overlap rule: the smaller node wins; on equal size the later pattern wins.
- * `@name` is classified from the vocabulary and the document's definitions. */
+ * `@name` goes to JoySyntax::classify. */
 const char kJoyQuery[] = R"scm(
 (symbol) @name
 (library_keyword) @keyword
@@ -136,16 +146,39 @@ const char kDspQuery[] = R"scm(
 (comment) @comment
 )scm";
 
-constexpr int kCaptureName = TokenTypeCount; /* classify by text */
-
 const TSLanguage *language(Dialect d) { return d == DialectDsp ? tree_sitter_joydsp() : tree_sitter_joy(); }
+const char *query(Dialect d) { return d == DialectDsp ? kDspQuery : kJoyQuery; }
 
-bool is_comment(const char *t) {
-	return !std::strcmp(t, "line_comment") || !std::strcmp(t, "block_comment") || !std::strcmp(t, "comment");
+/* Palette roles by name, plus Joy's own capture names. */
+const CaptureRoles &capture_roles() {
+	static const CaptureRoles roles = [] {
+		CaptureRoles r = default_capture_roles();
+		r.push_back({"name", kRoleByText});
+		r.push_back({"constant", RoleMeta});
+		r.push_back({"char", RoleEscape});
+		return r;
+	}();
+	return roles;
 }
+
+bool is_comment_type(const char *t) { return std::strstr(t, "comment") != nullptr; }
 
 bool is_name_node(const char *t) {
 	return !std::strcmp(t, "symbol") || !std::strcmp(t, "identifier") || !std::strcmp(t, "operator");
+}
+
+bool is_opener(char c) { return c == '(' || c == '[' || c == '{'; }
+bool is_closer(char c) { return c == ')' || c == ']' || c == '}'; }
+char partner_of(char c) {
+	switch (c) {
+	case '(': return ')';
+	case '[': return ']';
+	case '{': return '}';
+	case ')': return '(';
+	case ']': return '[';
+	case '}': return '{';
+	}
+	return 0;
 }
 
 } // namespace
@@ -158,259 +191,36 @@ const Word *find_word(Dialect d, const std::string &name) {
 	return it == v.index.end() ? nullptr : &v.words[it->second];
 }
 
-const char *token_type_name(TokenType t) {
-	static const char *const names[TokenTypeCount] = {
-		"default", "keyword", "builtin", "function", "combinator", "constant", "string",
-		"char",    "number",  "special", "comment",  "bracket",    "operator"};
-	return (t >= 0 && t < TokenTypeCount) ? names[t] : "?";
-}
+/* --- syntax --------------------------------------------------------------- */
 
-/* -1 = an unknown capture name, ignored. */
-static int type_for_capture(const std::string &name) {
-	if (name == "name")
-		return kCaptureName;
-	for (int t = 0; t < TokenTypeCount; ++t)
-		if (name == token_type_name((TokenType)t))
-			return t;
-	return -1;
-}
+JoySyntax::JoySyntax(Dialect d) : TsSyntax(language(d), query(d), capture_roles()), mDialect(d) {}
 
-/* --- lifecycle and parsing ----------------------------------------------- */
-
-Syntax::Syntax(Dialect d) : mDialect(d) {
-	mParser = ts_parser_new();
-	ts_parser_set_language(mParser, language(d));
-	mCursor = ts_query_cursor_new();
-	build_query();
-	line_index();
-}
-
-Syntax::~Syntax() {
-	reset_tree();
-	if (mQuery)
-		ts_query_delete(mQuery);
-	ts_query_cursor_delete(mCursor);
-	ts_parser_delete(mParser);
-}
-
-void Syntax::reset_tree() {
-	if (mTree)
-		ts_tree_delete(mTree);
-	mTree = nullptr;
-}
-
-void Syntax::set_dialect(Dialect d) {
+void JoySyntax::set_dialect(Dialect d) {
 	if (d == mDialect)
 		return;
 	mDialect = d;
-	reset_tree();
-	ts_parser_set_language(mParser, language(d));
-	if (mQuery)
-		ts_query_delete(mQuery);
-	mQuery = nullptr;
-	build_query();
-	mRevision = -1;
-	std::fill(mLineValid.begin(), mLineValid.end(), false);
+	set_language(language(d), query(d), capture_roles());
+	mDefsParse = -1;
 }
 
-void Syntax::build_query() {
-	const char *src = mDialect == DialectDsp ? kDspQuery : kJoyQuery;
-	uint32_t err_offset = 0;
-	TSQueryError err = TSQueryErrorNone;
-	mQuery = ts_query_new(language(mDialect), src, (uint32_t)std::strlen(src), &err_offset, &err);
-	mCaptureType.clear();
-	if (!mQuery)
-		return; /* a bug in the query: tests assert this never happens */
-	const uint32_t ncap = ts_query_capture_count(mQuery);
-	mCaptureType.resize(ncap);
-	for (uint32_t i = 0; i < ncap; ++i) {
-		uint32_t len = 0;
-		const char *name = ts_query_capture_name_for_id(mQuery, i, &len);
-		mCaptureType[i] = type_for_capture(std::string(name, len));
-	}
-}
-
-void Syntax::line_index() {
-	mLineStarts.assign(1, 0);
-	for (size_t i = 0; i < mText.size(); ++i)
-		if (mText[i] == '\n')
-			mLineStarts.push_back((int)i + 1);
-	mLineTokens.assign(mLineStarts.size(), std::vector<Token>());
-	mLineValid.assign(mLineStarts.size(), false);
-}
-
-int Syntax::line_of(int offset) const {
-	auto it = std::upper_bound(mLineStarts.begin(), mLineStarts.end(), offset);
-	return (int)(it - mLineStarts.begin()) - 1;
-}
-
-int Syntax::line_end(int line) const {
-	return line + 1 < line_count() ? mLineStarts[(size_t)line + 1] - 1 : (int)mText.size();
-}
-
-static TSPoint point_of(const std::vector<int> &starts, int offset) {
-	auto it = std::upper_bound(starts.begin(), starts.end(), offset);
-	const int row = (int)(it - starts.begin()) - 1;
-	return TSPoint{(uint32_t)row, (uint32_t)(offset - starts[(size_t)row])};
-}
-
-void Syntax::update(const std::string &text, int revision) {
-	if (mTree && revision == mRevision)
-		return;
-	mRevision = revision;
-	if (mTree && text == mText)
-		return;
-
-	if (mTree) {
-		/* The edit is the span where old and new differ. */
-		const size_t n0 = mText.size(), n1 = text.size(), lim = std::min(n0, n1);
-		size_t p = 0;
-		while (p < lim && mText[p] == text[p])
-			++p;
-		size_t s = 0;
-		while (s < lim - p && mText[n0 - 1 - s] == text[n1 - 1 - s])
-			++s;
-		TSInputEdit e;
-		e.start_byte = (uint32_t)p;
-		e.old_end_byte = (uint32_t)(n0 - s);
-		e.new_end_byte = (uint32_t)(n1 - s);
-		e.start_point = point_of(mLineStarts, (int)p);
-		e.old_end_point = point_of(mLineStarts, (int)(n0 - s));
-		mText = text;
-		line_index();
-		e.new_end_point = point_of(mLineStarts, (int)(n1 - s));
-		ts_tree_edit(mTree, &e);
-	} else {
-		mText = text;
-		line_index();
-	}
-	TSTree *t = ts_parser_parse_string(mParser, mTree, mText.data(), (uint32_t)mText.size());
-	reset_tree();
-	mTree = t;
-	++mParses;
-	std::fill(mLineValid.begin(), mLineValid.end(), false);
-}
-
-bool Syntax::has_error() const { return mTree && ts_node_has_error(ts_tree_root_node(mTree)); }
-
-/* --- highlight ------------------------------------------------------------ */
-
-/* Names defined in the document: top-level definitions. */
-static std::unordered_set<std::string> defined_names(TSNode root, const std::string &text) {
-	std::unordered_set<std::string> out;
-	const uint32_t n = ts_node_named_child_count(root);
-	for (uint32_t i = 0; i < n; ++i) {
-		const TSNode c = ts_node_named_child(root, i);
-		const TSNode name = ts_node_child_by_field_name(c, "name", 4);
-		if (!ts_node_is_null(name)) {
-			const uint32_t a = ts_node_start_byte(name), b = ts_node_end_byte(name);
-			out.insert(text.substr(a, b - a));
-		}
-	}
-	return out;
-}
-
-const std::vector<Token> &Syntax::tokens(int line) {
-	static const std::vector<Token> kEmpty;
-	if (line < 0 || line >= line_count() || !mTree)
-		return kEmpty;
-	if (mLineValid[(size_t)line])
-		return mLineTokens[(size_t)line];
-
-	const int ls = mLineStarts[(size_t)line];
-	const int le = line_end(line);
-	std::vector<Token> &out = mLineTokens[(size_t)line];
-	out.clear();
-	mLineValid[(size_t)line] = true;
-	if (le <= ls)
-		return out;
-
-	struct Span {
-		int a, b;
-		uint32_t size, pattern;
-		TokenType type;
-	};
-	std::vector<Span> spans;
-	bool have_defs = false;
-	std::unordered_set<std::string> defs;
-	if (mQuery) {
-		ts_query_cursor_set_byte_range(mCursor, (uint32_t)ls, (uint32_t)le);
-		ts_query_cursor_exec(mCursor, mQuery, ts_tree_root_node(mTree));
-		TSQueryMatch m;
-		while (ts_query_cursor_next_match(mCursor, &m)) {
-			for (uint16_t k = 0; k < m.capture_count; ++k) {
-				const int ct = mCaptureType[m.captures[k].index];
-				if (ct < 0)
-					continue;
-				const int a = (int)ts_node_start_byte(m.captures[k].node);
-				const int b = (int)ts_node_end_byte(m.captures[k].node);
-				if (b <= ls || a >= le)
-					continue;
-				TokenType t = (TokenType)ct;
-				if (ct == kCaptureName) {
-					const std::string s = mText.substr((size_t)a, (size_t)(b - a));
-					if (const Word *w = find_word(mDialect, s)) {
-						t = w->role;
-					} else {
-						if (!have_defs) {
-							defs = defined_names(ts_tree_root_node(mTree), mText);
-							have_defs = true;
-						}
-						t = defs.count(s) ? Function : Default;
-					}
-				}
-				spans.push_back(Span{std::max(a, ls), std::min(b, le), (uint32_t)(b - a), m.pattern_index, t});
+int JoySyntax::classify(int start, int end) {
+	const std::string s = text().substr((size_t)start, (size_t)(end - start));
+	if (const Word *w = find_word(mDialect, s))
+		return w->role;
+	if (mDefsParse != parses()) {
+		mDefs.clear();
+		const TSNode root = ts_tree_root_node(tree());
+		const uint32_t n = ts_node_named_child_count(root);
+		for (uint32_t i = 0; i < n; ++i) {
+			const TSNode name = ts_node_child_by_field_name(ts_node_named_child(root, i), "name", 4);
+			if (!ts_node_is_null(name)) {
+				const uint32_t a = ts_node_start_byte(name), b = ts_node_end_byte(name);
+				mDefs.insert(text().substr(a, b - a));
 			}
 		}
+		mDefsParse = parses();
 	}
-	std::sort(spans.begin(), spans.end(), [](const Span &x, const Span &y) {
-		return x.size != y.size ? x.size > y.size : x.pattern < y.pattern;
-	});
-	std::vector<unsigned char> role((size_t)(le - ls), (unsigned char)Default);
-	for (const Span &s : spans)
-		std::fill(role.begin() + (s.a - ls), role.begin() + (s.b - ls), (unsigned char)s.type);
-
-	int i = 0;
-	const int n = le - ls;
-	while (i < n) {
-		int j = i + 1;
-		while (j < n && role[(size_t)j] == role[(size_t)i])
-			++j;
-		out.push_back(Token{i, j - i, (TokenType)role[(size_t)i]});
-		i = j;
-	}
-	return out;
-}
-
-/* --- brackets ------------------------------------------------------------- */
-
-static char partner_of(char c) {
-	switch (c) {
-	case '(': return ')';
-	case '[': return ']';
-	case '{': return '}';
-	case ')': return '(';
-	case ']': return '[';
-	case '}': return '{';
-	}
-	return 0;
-}
-
-static bool is_opener(char c) { return c == '(' || c == '[' || c == '{'; }
-static bool is_closer(char c) { return c == ')' || c == ']' || c == '}'; }
-
-/* The one-byte bracket leaf exactly at `off`, or a null node. "v[" and "m["
- * are two bytes and do not match; their "]" pairs with nothing. */
-static TSNode bracket_leaf(TSNode root, int off, char *c) {
-	TSNode n = ts_node_descendant_for_byte_range(root, (uint32_t)off, (uint32_t)off + 1);
-	if (ts_node_is_null(n) || ts_node_child_count(n) != 0 || ts_node_is_named(n) || ts_node_is_missing(n) ||
-		(int)ts_node_start_byte(n) != off || ts_node_end_byte(n) != (uint32_t)off + 1)
-		return TSNode{};
-	const char *t = ts_node_type(n);
-	if (!t || std::strlen(t) != 1 || !partner_of(t[0]))
-		return TSNode{};
-	*c = t[0];
-	return n;
+	return mDefs.count(s) ? RoleFunction : RoleText;
 }
 
 /* DSP `let | a b |`: the pipe at `off` pairs with the other pipe of its
@@ -430,73 +240,14 @@ static bool pipe_pair(TSNode root, const std::string &text, int off, bool first,
 	return true;
 }
 
-BracketMatch Syntax::match_bracket(int caret) const {
+BracketMatch JoySyntax::match_bracket(int caret) const {
 	BracketMatch r;
-	if (!mTree)
-		return r;
-	const TSNode root = ts_tree_root_node(mTree);
-	if (mDialect == DialectDsp &&
-		(pipe_pair(root, mText, caret, true, &r) || pipe_pair(root, mText, caret - 1, false, &r)))
-		return r;
-	char c = 0;
-	TSNode n{};
-	const int len = (int)mText.size();
-	if (caret < len && is_opener(mText[(size_t)caret]))
-		n = bracket_leaf(root, caret, &c);
-	if (ts_node_is_null(n) && caret > 0 && is_closer(mText[(size_t)caret - 1]))
-		n = bracket_leaf(root, caret - 1, &c);
-	if (ts_node_is_null(n))
-		return r;
-
-	/* Brackets pair up among siblings: nested pairs live inside child nodes, and
-	 * an ERROR parent keeps flat tokens, so count depth over the siblings. */
-	const TSNode parent = ts_node_parent(n);
-	if (ts_node_is_null(parent))
-		return r;
-	const bool open = is_opener(c);
-	const char want = partner_of(c);
-	const uint32_t count = ts_node_child_count(parent);
-	int self = -1;
-	for (uint32_t i = 0; i < count; ++i)
-		if (ts_node_eq(ts_node_child(parent, i), n))
-			self = (int)i;
-	if (self < 0)
-		return r;
-	int depth = 0;
-	for (int i = self + (open ? 1 : -1); i >= 0 && i < (int)count; i += open ? 1 : -1) {
-		const TSNode s = ts_node_child(parent, (uint32_t)i);
-		if (ts_node_is_named(s) || ts_node_is_missing(s))
-			continue;
-		const char *t = ts_node_type(s);
-		if (!t || std::strlen(t) != 1)
-			continue;
-		if (t[0] == c)
-			++depth;
-		else if (t[0] == want && depth-- == 0) {
-			const int a = (int)ts_node_start_byte(n), b = (int)ts_node_start_byte(s);
-			r.first = std::min(a, b);
-			r.second = std::max(a, b);
+	if (tree() && mDialect == DialectDsp) {
+		const TSNode root = ts_tree_root_node(tree());
+		if (pipe_pair(root, text(), caret, true, &r) || pipe_pair(root, text(), caret - 1, false, &r))
 			return r;
-		}
 	}
-	return r;
-}
-
-/* --- indentation ---------------------------------------------------------- */
-
-int leading_ws(const std::string &line) {
-	int i = 0;
-	while (i < (int)line.size() && (line[(size_t)i] == ' ' || line[(size_t)i] == '\t'))
-		++i;
-	return i;
-}
-
-int Syntax::line_indent(int line) const {
-	const int a = mLineStarts[(size_t)line];
-	int i = a;
-	while (i < (int)mText.size() && (mText[(size_t)i] == ' ' || mText[(size_t)i] == '\t'))
-		++i;
-	return i - a;
+	return TsSyntax::match_bracket(caret);
 }
 
 /* Keywords after which a Joy definition list starts. */
@@ -507,16 +258,17 @@ static bool opens_definitions(const char *t) {
 	return false;
 }
 
-int Syntax::indent_at(int caret, int tab) const {
-	caret = std::max(0, std::min(caret, (int)mText.size()));
+int JoySyntax::indent_at(int caret, int tab) const {
+	const std::string &t = text();
+	caret = std::max(0, std::min(caret, (int)t.size()));
 	const int line = line_of(caret);
-	const int ls = mLineStarts[(size_t)line];
+	const int ls = line_start(line);
 	const int own = std::min(line_indent(line), caret - ls);
 	/* Blank up to the caret, or a comment line: keep the indentation. */
-	if (own == caret - ls || mText[(size_t)(ls + own)] == '#' || !mTree)
+	if (own == caret - ls || t[(size_t)(ls + own)] == '#' || !tree())
 		return own;
 
-	const TSNode root = ts_tree_root_node(mTree);
+	const TSNode root = ts_tree_root_node(tree());
 	for (TSNode n = ts_node_descendant_for_byte_range(root, (uint32_t)caret, (uint32_t)caret); !ts_node_is_null(n);
 		 n = ts_node_parent(n))
 		if (!std::strcmp(ts_node_type(n), "string") && (int)ts_node_start_byte(n) < caret &&
@@ -543,17 +295,17 @@ int Syntax::indent_at(int caret, int tab) const {
 			continue;
 		/* a leaf */
 		const int b = (int)ts_node_end_byte(n);
-		const char *t = ts_node_type(n);
-		if (b <= caret && b > a && !is_comment(t)) {
+		const char *type = ts_node_type(n);
+		if (b <= caret && b > a && !is_comment_type(type)) {
 			const TSPoint p = ts_node_start_point(n);
 			if (!stack.empty() && stack.back().follow < 0 && stack.back().row == (int)p.row)
 				stack.back().follow = (int)p.column;
-			const char c = std::strlen(t) == 1 ? t[0] : 0;
+			const char c = std::strlen(type) == 1 ? type[0] : 0;
 			if (is_opener(c))
 				stack.push_back(Open{c, (int)p.row, -1});
 			else if (is_closer(c) && !stack.empty() && stack.back().c == partner_of(c))
 				stack.pop_back();
-			last = t;
+			last = type;
 			last_row = (int)p.row;
 		}
 		while (!ts_tree_cursor_goto_next_sibling(&cur)) {
@@ -578,15 +330,13 @@ int Syntax::indent_at(int caret, int tab) const {
 	return own;
 }
 
-int Syntax::reindent_at(int caret, int tab) const {
-	(void)tab;
-	if (caret <= 0 || caret > (int)mText.size())
-		return -1;
-	if (!is_closer(mText[(size_t)caret - 1]))
+int JoySyntax::reindent_at(int caret, int tab) const {
+	const std::string &t = text();
+	if (caret <= 0 || caret > (int)t.size() || !is_closer(t[(size_t)caret - 1]))
 		return -1;
 	const int line = line_of(caret - 1);
 	const int cur = line_indent(line);
-	if (mLineStarts[(size_t)line] + cur != caret - 1)
+	if (line_start(line) + cur != caret - 1)
 		return -1; /* the closer is not the first thing on the line */
 	const BracketMatch m = match_bracket(caret);
 	if (!m.valid())
@@ -594,8 +344,6 @@ int Syntax::reindent_at(int caret, int tab) const {
 	const int want = line_indent(line_of(m.first));
 	return want != cur ? want : -1;
 }
-
-/* --- evaluation span ------------------------------------------------------ */
 
 /* True when `n` ends a Joy unit: "." itself, or a node whose last leaf is ".". */
 static bool ends_unit(TSNode n) {
@@ -610,28 +358,17 @@ static bool ends_unit(TSNode n) {
 	return false;
 }
 
-EvalSpan Syntax::eval_span(int caret, int sel_start, int sel_end, EvalMode mode) const {
-	EvalSpan s;
-	const int len = (int)mText.size();
-	if (mode == EvalModeDocument) {
-		if (len > 0) {
-			s.start = 0;
-			s.end = len;
-		}
-		return s;
-	}
-	if (sel_start >= 0 && sel_end > sel_start) {
-		s.start = sel_start;
-		s.end = std::min(sel_end, len);
-		return s;
-	}
+EvalSpan JoySyntax::eval_span(int caret, int sel_start, int sel_end, EvalMode mode) const {
+	if (mode != EvalModeBlock || (sel_start >= 0 && sel_end > sel_start) || !tree())
+		return Syntax::eval_span(caret, sel_start, sel_end, mode);
+	const int len = (int)text().size();
 	caret = std::max(0, std::min(caret, len));
 	const int line = line_of(caret);
-	auto blank = [&](int l) { return mLineStarts[(size_t)l] + line_indent(l) >= line_end(l); };
+	auto blank = [&](int l) { return line_start(l) + line_indent(l) >= line_end(l); };
+	const TSNode root = ts_tree_root_node(tree());
 
-	if (mode == EvalModeBlock && mTree && mDialect == DialectJoy) {
+	if (mDialect == DialectJoy) {
 		/* Units: runs of top-level items, each ending with '.'; the last may not. */
-		const TSNode root = ts_tree_root_node(mTree);
 		const uint32_t count = ts_node_child_count(root);
 		EvalSpan best;
 		auto consider = [&](int a, int b) {
@@ -639,7 +376,7 @@ EvalSpan Syntax::eval_span(int caret, int sel_start, int sel_end, EvalMode mode)
 			if (line < r0 || line > r1)
 				return false;
 			/* From the line start, unless an earlier unit ends on that line. */
-			const int ls = mLineStarts[(size_t)r0];
+			const int ls = line_start(r0);
 			EvalSpan u;
 			u.start = ls + line_indent(r0) == a ? ls : a;
 			u.end = b;
@@ -655,7 +392,7 @@ EvalSpan Syntax::eval_span(int caret, int sel_start, int sel_end, EvalMode mode)
 		bool hit = false;
 		for (uint32_t i = 0; i < count && !hit; ++i) {
 			const TSNode c = ts_node_child(root, i);
-			if (is_comment(ts_node_type(c)) || ts_node_end_byte(c) == ts_node_start_byte(c))
+			if (is_comment_type(ts_node_type(c)) || ts_node_end_byte(c) == ts_node_start_byte(c))
 				continue;
 			if (a < 0)
 				a = (int)ts_node_start_byte(c);
@@ -669,17 +406,14 @@ EvalSpan Syntax::eval_span(int caret, int sel_start, int sel_end, EvalMode mode)
 			consider(a, b);
 		if (best.has_value())
 			return best;
-	}
-
-	if (mode == EvalModeBlock && mTree && mDialect == DialectDsp && !blank(line)) {
+	} else if (!blank(line)) {
 		/* Line kinds from the top-level nodes: 'd' definition, 'e' expression. */
 		std::vector<char> kind((size_t)line_count(), 0);
-		const TSNode root = ts_tree_root_node(mTree);
 		const uint32_t count = ts_node_named_child_count(root);
 		for (uint32_t i = 0; i < count; ++i) {
 			const TSNode c = ts_node_named_child(root, i);
 			const char *t = ts_node_type(c);
-			if (is_comment(t))
+			if (is_comment_type(t))
 				continue;
 			const int r = (int)ts_node_start_point(c).row;
 			if (r < line_count())
@@ -691,100 +425,30 @@ EvalSpan Syntax::eval_span(int caret, int sel_start, int sel_end, EvalMode mode)
 				--r0;
 			while (r1 + 1 < line_count() && kind[(size_t)r1 + 1] == 'e')
 				++r1;
-			s.start = mLineStarts[(size_t)r0];
+			EvalSpan s;
+			s.start = line_start(r0);
 			s.end = line_end(r1);
 			return s;
 		}
 	}
-
-	if (!blank(line)) {
-		s.start = mLineStarts[(size_t)line];
-		s.end = line_end(line);
-	}
-	return s;
+	return Syntax::eval_span(caret, sel_start, sel_end, EvalModeLine);
 }
 
-/* --- status bar ------------------------------------------------------------ */
-
-std::vector<SyntaxError> Syntax::errors() const {
-	std::vector<SyntaxError> out;
-	if (!mTree || !has_error())
-		return out;
-	TSTreeCursor cur = ts_tree_cursor_new(ts_tree_root_node(mTree));
-	bool done = false;
-	while (!done) {
-		const TSNode n = ts_tree_cursor_current_node(&cur);
-		bool descend = ts_node_has_error(n);
-		if (ts_node_is_missing(n)) {
-			const int a = (int)ts_node_start_byte(n);
-			out.push_back(SyntaxError{a, a, std::string("missing ") + ts_node_type(n)});
-			descend = false;
-		} else if (ts_node_is_error(n)) {
-			out.push_back(SyntaxError{(int)ts_node_start_byte(n), (int)ts_node_end_byte(n), "syntax error"});
-			descend = false;
-		}
-		if (descend && ts_tree_cursor_goto_first_child(&cur))
-			continue;
-		while (!ts_tree_cursor_goto_next_sibling(&cur)) {
-			if (!ts_tree_cursor_goto_parent(&cur)) {
-				done = true;
-				break;
-			}
-		}
-	}
-	ts_tree_cursor_delete(&cur);
-	return out;
-}
-
-std::string Syntax::word_at(int caret) const {
-	if (!mTree)
+std::string JoySyntax::word_at(int caret) const {
+	if (!tree())
 		return "";
-	const TSNode root = ts_tree_root_node(mTree);
+	const TSNode root = ts_tree_root_node(tree());
 	for (int off : {caret, caret - 1}) {
-		if (off < 0 || off >= (int)mText.size())
+		if (off < 0 || off >= (int)text().size())
 			continue;
 		/* named: Joy's `operator` node wraps an anonymous "+" leaf */
 		const TSNode n = ts_node_named_descendant_for_byte_range(root, (uint32_t)off, (uint32_t)off + 1);
 		if (ts_node_is_null(n) || !is_name_node(ts_node_type(n)))
 			continue;
 		const uint32_t a = ts_node_start_byte(n), b = ts_node_end_byte(n);
-		return mText.substr(a, b - a);
+		return text().substr(a, b - a);
 	}
 	return "";
 }
 
-/* --- dedent --------------------------------------------------------------- */
-
-std::string dedent(const std::string &code) {
-	int common = -1;
-	size_t i = 0;
-	while (i <= code.size()) {
-		size_t e = code.find('\n', i);
-		if (e == std::string::npos)
-			e = code.size();
-		const std::string line = code.substr(i, e - i);
-		const int ws = leading_ws(line);
-		if (ws < (int)line.size() && line[(size_t)ws] != '\r')
-			common = common < 0 ? ws : std::min(common, ws);
-		i = e + 1;
-	}
-	if (common <= 0)
-		return code;
-	std::string out;
-	out.reserve(code.size());
-	i = 0;
-	while (i <= code.size()) {
-		size_t e = code.find('\n', i);
-		const bool last = e == std::string::npos;
-		if (last)
-			e = code.size();
-		const std::string line = code.substr(i, e - i);
-		out += line.substr(std::min((size_t)common, (size_t)leading_ws(line)));
-		if (!last)
-			out += '\n';
-		i = e + 1;
-	}
-	return out;
-}
-
-} // namespace joy_code
+} // namespace joyc

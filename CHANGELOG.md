@@ -191,6 +191,10 @@
 
 ### Changed
 
+- `joy_code` is rebuilt on [mx-code](https://github.com/shakfu/mx-code), a submodule at `source/thirdparty/mx-code`, which supplies the editor and the Max box; `joy_code` keeps the Joy and DSP syntax rules. Its sources are a copy of `joy_code` in [mx-code-adapters](https://github.com/shakfu/mx-code-adapters). The builtin lists are checked-in files in `joy_code/vocab/` instead of being generated at build time, so the copy builds outside joy-max; the new `joy_code_vocab` test regenerates them and fails on a difference. The DSP grammar moved to `source/thirdparty/tree-sitter-joydsp`.
+
+- `joy_code` `@file` is found in the Max search path, and a file found at load wins over the text saved in the patcher.
+
 - `dsp_func_load_text` accepts a tab after `def`, and reports a bare `def` as a missing name instead of "expected 'def'".
 
 - Vendored Joy (`source/projects/joy`) updated to upstream `a7c26ac`: `let`, `match` and `cases` substitute values into the body instead of rebinding the global symbol table. See `source/projects/joy/doc/dev/lexical-let.md`.

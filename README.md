@@ -117,7 +117,7 @@ In-patch editor with tree-sitter highlighting, for `joy`, `joy~` and `dsp_graph~
 | Cmd-Return | Joy: the items up to the next top-level `.`, so a `DEFINE` block goes whole. DSP: the `def` line, or the paragraph of expression lines |
 | Cmd-Shift-Return | the document |
 
-A selection always wins. `bang` sends the document. With `@autorun 1` the document is sent once the patcher has loaded, so a `[joy]`'s definitions come back on reopen; Joy's own state is not saved. The status bar shows the stack signature of the builtin at the caret, else the parse error on its line. Tab completes document names and builtins. The Joy builtins come from the interpreter's primitive table and the DSP builtins from libdsp, so new primitives appear without editing the editor. See `help/joy_code.maxhelp`.
+A selection always wins. `bang` sends the document. With `@autorun 1` the document is sent once the patcher has loaded, so a `[joy]`'s definitions come back on reopen; Joy's own state is not saved. The status bar shows the stack signature of the builtin at the caret, else the parse error on its line. Tab completes document names and builtins. The Joy builtins come from the interpreter's primitive table and the DSP builtins from libdsp, through `joy_code/vocab/`; the `joy_code_vocab` test fails when those files fall behind. `@file` is absolute or a name in the Max search path, and when found at load it is read in place of the text saved in the patcher. See `help/joy_code.maxhelp`.
 
 The `code` message:
 
