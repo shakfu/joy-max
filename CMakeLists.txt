@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.19)
 
+# Before project(), which otherwise creates this entry empty: max-pretarget then
+# skips its default and the compiler targets the SDK's macOS (26.0).
+if (NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS version" FORCE)
+endif ()
+
 string(REGEX REPLACE "(.*)/" "" THIS_FOLDER_NAME "${CMAKE_CURRENT_SOURCE_DIR}")
 project(${THIS_FOLDER_NAME})
 

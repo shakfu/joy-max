@@ -129,6 +129,8 @@
 
 ### Fixed
 
+- `joy`, `joy~` and `dsp_graph~` required macOS 26.0, the SDK version, so they would not load on earlier systems. CMake creates `CMAKE_OSX_DEPLOYMENT_TARGET` empty in `project()`, so max-pretarget's default never applied; the top-level `CMakeLists.txt` now sets 12.0 before `project()`.
+
 - **Floats in messages kept 6 significant digits** (`dsp_graph~`, `joy~`, `joy`). A message was turned into code text with Max's `atom_gettext`, so `0.123456789` compiled as `0.123457`. `patchers/tests/max_boundary.maxpat` measured it. Floats now go through libdsp's new `dsp_format_number`: the shortest text that reads back as the same double, always with a `.` or exponent. That also keeps a whole float such as `1.0` a float in `[joy]`, which read `1.` as the integer 1 and a statement end.
 
 - **Joy ran on whichever thread sent the message** (`joy`, `joy~`). With Overdrive on, a `metro` ran Joy on the scheduler thread: a long evaluation stalled all timing for up to `@timeout`, and a UI message could enter the same interpreter at once. Joy's GC stack bottom is process-global, so two instances on two threads also raced. Every message that runs Joy or swaps a graph is now deferred to the main thread, in all three DSP and Joy objects. `param` still applies at once: a per-object critical section orders it against graph swaps, which free the old graph.
